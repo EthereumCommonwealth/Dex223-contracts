@@ -379,9 +379,11 @@ IERC223Recipient
     {
         require(params.amount0Max > 0 || params.amount1Max > 0);
         // Uniswap maps recipient 0 to this contract so a multicall can unwrap or sweep afterwards.
-        // This manager has no sweep for ERC-20 or ERC-223, so anything collected here is stranded
-        // (and WETH9 would be claimable by anyone through unwrapWETH9). Refuse it instead.
-        require(params.recipient != address(0), 'Invalid recipient');
+        // This manager has no sweep for ERC-20 or ERC-223, so anything collected to it is stranded:
+        // ERC-20 stays here, ERC-223 is booked as a deposit of the pool that nobody can withdraw, and
+        // WETH9 would be claimable by anyone through unwrapWETH9. Refuse both address(0) and this
+        // contract as the recipient.
+        require(params.recipient != address(0) && params.recipient != address(this), 'Invalid recipient');
 
         uint8 tokensOut = params.tokensOutCode;
 
