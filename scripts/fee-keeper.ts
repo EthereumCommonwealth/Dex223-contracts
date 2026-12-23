@@ -93,13 +93,27 @@ async function assertLogsServed(block: number) {
 /// MIN_LOG_CHUNK is a real failure: going lower would take thousands of requests per run.
 export const MIN_LOG_CHUNK = 500
 
+/// Rate limits, timeouts and dropped connections say nothing about the range, so the same range is tried
+/// again after a pause. If it keeps failing it is halved, since some RPCs time out on ranges they dislike.
+const RETRY_WAITS_MS = [1_000, 3_000, 9_000]
+const TRANSIENT = /\b429\b|too many requests|rate limit|time(d)?[ -]?out|ECONN|EPIPE|EAI_AGAIN|socket|network error|fetch failed|\b50[234]\b|bad gateway|service unavailable/i
+
+/// RPC errors can quote the RPC URL, which may carry an API key.
+const redactUrls = (text: string) => text.replace(/\b(https?|wss?):\/\/\S+/gi, '<url>')
+
+const errorText = (e: any): string =>
+  [e?.code, e?.shortMessage ?? e?.message ?? String(e)].filter((x) => x !== undefined).join(' ').split('\n')[0]
+
 export async function logsInChunks<T>(
   fromBlock: number,
   toBlock: number,
   chunk: number,
   query: (from: number, to: number) => Promise<T[]>,
+  pause: (ms: number) => Promise<unknown> = (ms) => new Promise((done) => setTimeout(done, ms)),
 ): Promise<T[]> {
+  if (!Number.isInteger(chunk) || chunk < 1) fail('LOG_CHUNK must be a positive integer')
   const out: T[] = []
+  let retries = 0
   let size = chunk
   let from = fromBlock
   while (from <= toBlock) {
@@ -107,10 +121,19 @@ export async function logsInChunks<T>(
     try {
       out.push(...(await query(from, to)))
       from = to + 1
+      retries = 0
     } catch (e) {
+      const why = redactUrls(errorText(e))
+      if (TRANSIENT.test(why) && retries < RETRY_WAITS_MS.length) {
+        const wait = RETRY_WAITS_MS[retries++]
+        console.log(`eth_getLogs failed for ${to - from + 1} blocks (${why}), same range again in ${wait / 1000}s`)
+        await pause(wait)
+        continue
+      }
+      retries = 0
       const next = Math.floor((to - from + 1) / 2)
       if (next < MIN_LOG_CHUNK) throw e
-      console.log(`eth_getLogs refused ${to - from + 1} blocks, trying ${next}`)
+      console.log(`eth_getLogs refused ${to - from + 1} blocks (${why}), trying ${next}`)
       size = next
     }
   }

@@ -29,4 +29,39 @@ describe('fee keeper log ranges', () => {
     expect(error).to.eq('invalid params')
     expect(Math.min(...calls)).to.be.gte(MIN_LOG_CHUNK)
   })
+
+  it('retries a rate limit or timeout at the same size, after a pause', async () => {
+    const calls: number[] = []
+    const waits: number[] = []
+    const flaky = ['Too Many Requests', 'Headers Timeout Error']
+    const query = async (from: number, to: number) => {
+      const error = flaky.shift()
+      calls.push(to - from + 1)
+      if (error) throw new Error(error)
+      return blocks(from, to)
+    }
+    expect(await logsInChunks(1, 20_000, 10_000, query, async (ms) => waits.push(ms))).to.deep.eq(blocks(1, 20_000))
+    expect(calls).to.deep.eq([10_000, 10_000, 10_000, 10_000])
+    expect(waits).to.deep.eq([1_000, 3_000])
+  })
+
+  it('halves the range when a timeout does not go away, and stops in the end', async () => {
+    const calls: number[] = []
+    let error = ''
+    const query = async (from: number, to: number) => {
+      calls.push(to - from + 1)
+      throw new Error('request timed out')
+    }
+    await logsInChunks(1, 2_000, 2_000, query, async () => {}).catch((e) => (error = e.message))
+    expect(error).to.eq('request timed out')
+    expect(calls).to.deep.eq([2_000, 2_000, 2_000, 2_000, 1_000, 1_000, 1_000, 1_000, 500, 500, 500, 500])
+  })
+
+  it('rejects a LOG_CHUNK that is not a positive integer', async () => {
+    for (const bad of [NaN, 0, -5, 1.5]) {
+      let error = ''
+      await logsInChunks(1, 10, bad, rpc(10)).catch((e) => (error = e.message))
+      expect(error).to.eq('LOG_CHUNK must be a positive integer')
+    }
+  })
 })
