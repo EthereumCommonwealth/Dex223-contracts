@@ -36,12 +36,17 @@ interface IDex223PoolOracle {
 /// @dev Two valuations, because refusing to answer is safe for one use and unsafe for the other:
 ///      - getAmountOut is strict. It reverts unless every check passes. For anything that adds risk: a new
 ///        loan, or taking collateral out.
-///      - getLiquidationAmountOut keeps answering when a check fails. Dex223's own pool cannot stop or move
-///        it, because anyone with capital can move that pool. When the outside sources fail or disagree it
-///        waits out `liquidationGrace`, then takes the value that is lower for the position.
+///      - getLiquidationAmountOut keeps answering. A fresh Chainlink price is always the liquidation price:
+///        neither Dex223's pool nor the second source can move it or stop it, because anyone with capital
+///        can push a pool, and a TWAP lags in a crash. Only when the feed itself is down does the second
+///        source stand in, after `liquidationGrace`.
 ///      A token with no feed has no price here, so it cannot be collateral or a loan asset.
-///      The margin module today calls getAmountOut for liquidations and closing as well. It needs a new
-///      version that calls getLiquidationAmountOut there before this contract is used as its oracle.
+///      Give a TWAP second source a window no longer than `liquidationGrace`, so that one push of its pool
+///      cannot last through the grace period.
+///      The margin module needs a new version before this contract is its oracle. Today it calls
+///      getAmountOut for liquidations and closing too, and it requires a forced sale to return 95% of the
+///      oracle's quote. That quote no longer follows the Dex223 pool down, so holding the pool 5% low would
+///      stop every forced sale: the new version needs a sale floor or a route that does not depend on it.
 contract AnchoredOracle {
     enum Status { Ok, NoFeed, FeedDown, SecondDown, SecondDisagrees, PoolDown, PoolDisagrees }
 
@@ -57,7 +62,7 @@ contract AnchoredOracle {
     }
 
     struct Incident {
-        uint64 since;              // first poke() that saw the token's sources down or apart
+        uint64 since;              // first poke() that saw the token's feed down
         uint64 lastSeen;           // latest one
     }
 
@@ -69,10 +74,14 @@ contract AnchoredOracle {
     /// @notice An incident counts as continuous only while pokes are at most this far apart, so a record
     ///         left over from an old one cannot skip the grace period of a new one.
     uint256 public constant INCIDENT_GAP = 15 minutes;
+    /// @notice Wait before a change to a token that has been configured before. Positions already rely on it.
+    uint256 public constant CHANGE_DELAY = 2 days;
+    /// @notice A change not carried out this long after its delay has to be queued again.
+    uint256 public constant CHANGE_WINDOW = 7 days;
 
     IDex223PoolOracle public immutable poolOracle;
     ITokenStandardConverter public immutable converter;
-    /// @notice How long the outside sources must have been failing before liquidations use the lower value.
+    /// @notice How long a feed must have been down before liquidations use the second source.
     uint256 public immutable liquidationGrace;
 
     /// @notice Largest accepted gap between a pair's outside price and Dex223's own pool TWAP.
@@ -80,6 +89,10 @@ contract AnchoredOracle {
 
     mapping(address => TokenConfig) public tokens;
     mapping(address => Incident) public incidents;
+    /// @notice Tokens configured at any time, including removed ones.
+    mapping(address => bool) public known;
+    /// @notice When each pending change was queued, by change id (see ChangeQueued).
+    mapping(bytes32 => uint256) public queuedAt;
 
     address public owner;
     address public pendingOwner;
@@ -89,7 +102,9 @@ contract AnchoredOracle {
     event TokenSet(address indexed token, address feed, uint32 feedMaxAge, address second, uint32 secondMaxAge, uint16 maxDeviationBps);
     event TokenRemoved(address indexed token);
     event MaxPoolDeviationSet(uint16 bps);
-    event IncidentSeen(address indexed token, Status status, uint64 since);
+    event ChangeQueued(address indexed token, bytes32 indexed id, uint256 readyAt);
+    event ChangeCancelled(bytes32 indexed id);
+    event IncidentSeen(address indexed token, uint64 since);
     event IncidentCleared(address indexed token);
 
     modifier onlyOwner() {
@@ -128,8 +143,9 @@ contract AnchoredOracle {
     }
 
     /// @notice Support `token` (its ERC-20 address; the ERC-223 version follows through the converter).
-    /// @dev Refused unless the sources answer and agree right now, so a wrong feed, a wrong decimals or a
-    ///      reversed pair shows up here and not at the first loan.
+    /// @dev Immediate for a new token. For one configured before, the first call only queues the change and
+    ///      the same call after CHANGE_DELAY carries it out, so nobody can reprice open positions at once.
+    ///      Refused unless the sources answer and agree at that moment.
     function setToken(
         address token,
         uint8 tokenDecimals,
@@ -149,23 +165,47 @@ contract AnchoredOracle {
         } else {
             require(secondMaxAge == 0 && maxDeviationBps == 0, "AO: no second source");
         }
+        _checkDecimals(token, tokenDecimals);
+        if (known[token] && !_changeReady(token, keccak256(abi.encode(
+            "set", token, tokenDecimals, feed, feedMaxAge, second, secondMaxAge, maxDeviationBps
+        )))) return;
+        _store(token, tokenDecimals, feed, feedMaxAge, second, secondMaxAge, maxDeviationBps);
+    }
+
+    function _store(
+        address token,
+        uint8 tokenDecimals,
+        address feed,
+        uint32 feedMaxAge,
+        address second,
+        uint32 secondMaxAge,
+        uint16 maxDeviationBps
+    ) internal {
         uint8 feedDecimals = IAggregatorV3(feed).decimals();
         require(feedDecimals <= MAX_DECIMALS, "AO: bad decimals");
 
         tokens[token] = TokenConfig(token, feed, feedMaxAge, feedDecimals, tokenDecimals, second, secondMaxAge, maxDeviationBps);
         delete incidents[token];
+        known[token] = true;
         (Status status, , ) = _tokenPrices(tokens[token]);
         require(status == Status.Ok, "AO: sources not ready");
         emit TokenSet(token, feed, feedMaxAge, second, secondMaxAge, maxDeviationBps);
     }
 
     /// @notice Stop pricing `token`. Every position holding it can then be neither valued nor liquidated,
-    ///         so close those first.
+    ///         so close those first. Queued and delayed like a change.
     function removeToken(address token) external onlyOwner {
         require(tokens[token].feed != address(0), "AO: unknown token");
+        if (!_changeReady(token, keccak256(abi.encode("remove", token)))) return;
         delete tokens[token];
         delete incidents[token];
         emit TokenRemoved(token);
+    }
+
+    function cancelChange(bytes32 id) external onlyOwner {
+        require(queuedAt[id] != 0, "AO: not queued");
+        delete queuedAt[id];
+        emit ChangeCancelled(id);
     }
 
     /* Valuation */
@@ -179,27 +219,15 @@ contract AnchoredOracle {
         return out;
     }
 
-    /// @notice As getAmountOut, for liquidations: it does not stop because Dex223's own pool is off, and
-    ///         once the outside sources have been failing for `liquidationGrace` it returns the lowest value
-    ///         the working ones support. Reverts during the grace period, and when a token has no working
-    ///         source at all.
+    /// @notice As getAmountOut, for liquidations: at the feeds' prices, whatever Dex223's pool and the second
+    ///         source say. A feed that is down is replaced by its second source once it has been down for
+    ///         `liquidationGrace`. Reverts before that, and when neither works.
     function getLiquidationAmountOut(address buy, address sell, uint256 amountToSell) external view returns (uint256) {
         require(amountToSell > 0, "AO: zero amount");
         (address buy20, address sell20) = _pair(buy, sell);
         TokenConfig memory b = tokens[buy20];
         TokenConfig memory s = tokens[sell20];
-        (Status bs, uint256 bLow, uint256 bHigh, uint256 bFeed) = _range(b);
-        (Status ss, uint256 sLow, , uint256 sFeed) = _range(s);
-
-        if (bs == Status.Ok && ss == Status.Ok) return _value(amountToSell, s, sFeed, b, bFeed);
-        require(bs != Status.NoFeed && ss != Status.NoFeed, "AO: no feed");
-        require(bs == Status.Ok || _graceOver(buy20), "AO: liquidation grace");
-        require(ss == Status.Ok || _graceOver(sell20), "AO: liquidation grace");
-        // A healthy token keeps its feed price; only the one in trouble is taken at its worse end.
-        uint256 sellPrice = ss == Status.Ok ? sFeed : sLow;
-        uint256 buyPrice = bs == Status.Ok ? bFeed : bHigh;
-        require(sellPrice > 0 && buyPrice > 0, "AO: no working source");
-        return _value(amountToSell, s, sellPrice, b, buyPrice);
+        return _value(amountToSell, s, _liquidationPrice(sell20, s), b, _liquidationPrice(buy20, b));
     }
 
     /// @notice Why getAmountOut would refuse this pair now, or Ok. For the app, the bots and monitoring.
@@ -216,16 +244,15 @@ contract AnchoredOracle {
         return poolOracle.findPoolWithHighestLiquidity(tokenA, tokenB);
     }
 
-    /// @notice Record whether `token`'s outside sources are failing. Anyone may call it. The grace period
-    ///         counts from the first of a run of calls at most INCIDENT_GAP apart, so a liquidator has to
-    ///         keep calling it for as long as the trouble lasts.
+    /// @notice Record whether `token`'s feed is down. Anyone may call it. The grace period counts from the
+    ///         first of a run of calls at most INCIDENT_GAP apart, so a liquidator has to keep calling it for
+    ///         as long as the trouble lasts.
     function poke(address token) external {
         address token20 = _erc20Of(token);
         TokenConfig memory c = tokens[token20];
         require(c.feed != address(0), "AO: no feed");
-        (Status s, , ) = _tokenPrices(c);
         Incident storage incident = incidents[token20];
-        if (s == Status.Ok) {
+        if (_feedPrice(c) != 0) {
             if (incident.since != 0) {
                 delete incidents[token20];
                 emit IncidentCleared(token20);
@@ -236,7 +263,7 @@ contract AnchoredOracle {
             incident.since = uint64(block.timestamp);
         }
         incident.lastSeen = uint64(block.timestamp);
-        emit IncidentSeen(token20, s, incident.since);
+        emit IncidentSeen(token20, incident.since);
     }
 
     /* Internal */
@@ -274,13 +301,32 @@ contract AnchoredOracle {
         return (_close(feedPrice, secondPrice, c.maxDeviationBps) ? Status.Ok : Status.SecondDisagrees, feedPrice, secondPrice);
     }
 
-    /// @dev Lowest and highest price among the working sources; 0 and 0 when none works.
-    function _range(TokenConfig memory c) internal view returns (Status s, uint256 low, uint256 high, uint256 feedPrice) {
-        uint256 secondPrice;
-        (s, feedPrice, secondPrice) = _tokenPrices(c);
-        if (feedPrice == 0) return (s, secondPrice, secondPrice, 0);
-        if (secondPrice == 0) return (s, feedPrice, feedPrice, feedPrice);
-        (low, high) = feedPrice < secondPrice ? (feedPrice, secondPrice) : (secondPrice, feedPrice);
+    function _liquidationPrice(address token20, TokenConfig memory c) internal view returns (uint256 price) {
+        require(c.feed != address(0), "AO: no feed");
+        price = _feedPrice(c);
+        if (price != 0) return price;
+        if (c.second != address(0)) price = _secondPrice(c);
+        require(price != 0, "AO: no working source");
+        require(_graceOver(token20), "AO: liquidation grace");
+    }
+
+    /// @dev True when the change was queued long enough ago; otherwise queues it, or reverts while it waits.
+    function _changeReady(address token, bytes32 id) internal returns (bool) {
+        uint256 queued = queuedAt[id];
+        if (queued == 0 || block.timestamp > queued + CHANGE_DELAY + CHANGE_WINDOW) {
+            queuedAt[id] = block.timestamp;
+            emit ChangeQueued(token, id, block.timestamp + CHANGE_DELAY);
+            return false;
+        }
+        require(block.timestamp >= queued + CHANGE_DELAY, "AO: change waiting");
+        delete queuedAt[id];
+        return true;
+    }
+
+    /// @dev A token that reports its decimals must report these. Liquidation values have no other check on them.
+    function _checkDecimals(address token, uint8 tokenDecimals) internal view {
+        (bool ok, bytes memory data) = token.staticcall(abi.encodeWithSignature("decimals()"));
+        if (ok && data.length == 32) require(abi.decode(data, (uint256)) == tokenDecimals, "AO: bad decimals");
     }
 
     function _feedPrice(TokenConfig memory c) internal view returns (uint256) {
@@ -337,8 +383,10 @@ contract AnchoredOracle {
     /// @dev The configured address for either version of a token.
     function _erc20Of(address token) internal view returns (address) {
         if (tokens[token].feed != address(0)) return token;
-        address origin = converter.getERC20OriginFor(token);
-        return origin == address(0) ? token : origin;
+        address erc20 = converter.getERC20OriginFor(token);
+        // A token created as ERC-223 has an ERC-20 wrapper instead of an ERC-20 origin.
+        if (erc20 == address(0)) erc20 = converter.getERC20WrapperFor(token);
+        return erc20 == address(0) ? token : erc20;
     }
 
     function _requireOk(Status s) internal pure {

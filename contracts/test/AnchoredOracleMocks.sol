@@ -67,7 +67,9 @@ contract MockPoolOracle {
 
 contract MockOriginConverter {
     mapping(address => address) public getERC20OriginFor;
+    mapping(address => address) public getERC20WrapperFor;
     function set(address erc223, address erc20) external { getERC20OriginFor[erc223] = erc20; }
+    function setWrapper(address erc223, address erc20) external { getERC20WrapperFor[erc223] = erc20; }
 }
 
 contract MockDecimalsToken {

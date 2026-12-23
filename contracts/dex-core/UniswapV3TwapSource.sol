@@ -16,7 +16,8 @@ interface ITwapTokenDecimals {
 /// @notice A second source for AnchoredOracle, independent of Chainlink and of Dex223's own pools. Point it
 ///         at a deep mainnet pool, such as WETH/USDC 0.05%.
 /// @dev It counts the stablecoin as exactly one dollar. If the stablecoin loses its peg this price moves away
-///      from the token's Chainlink feed, and AnchoredOracle stops new loans, which is the wanted result.
+///      from the token's Chainlink feed, and AnchoredOracle stops new loans, which is the wanted result. If
+///      the token's feed is down at the same time, liquidations use this price with the peg error in it.
 contract UniswapV3TwapSource {
     address public immutable pool;
     address public immutable token;
@@ -24,8 +25,9 @@ contract UniswapV3TwapSource {
     uint32 public immutable window;
     /// @notice Harmonic-mean liquidity the pool must have held over the window. Below it there is no price.
     uint128 public immutable minLiquidity;
-    uint128 private immutable oneToken;
-    uint256 private immutable stableUnit;
+    /// @dev Quoted amount: 1e12 whole tokens, so that a very cheap token is not rounded to the stablecoin's unit.
+    uint128 private immutable baseAmount;
+    uint256 private immutable quoteUnit;
 
     constructor(address _pool, address _token, uint32 _window, uint128 _minLiquidity) {
         require(_window >= 10 minutes && _window <= 1 days, "TS: bad window");
@@ -42,8 +44,8 @@ contract UniswapV3TwapSource {
         stable = _stable;
         window = _window;
         minLiquidity = _minLiquidity;
-        oneToken = uint128(10 ** uint256(tokenDecimals));
-        stableUnit = 10 ** uint256(stableDecimals);
+        baseAmount = uint128(10 ** (uint256(tokenDecimals) + 12));
+        quoteUnit = 10 ** (uint256(stableDecimals) + 12);
     }
 
     /// @notice Mean price over the last `window` seconds. Reverts when the pool's history is too short.
@@ -51,7 +53,7 @@ contract UniswapV3TwapSource {
         require(_token == token, "TS: other token");
         (int24 tick, uint128 liquidity) = OracleLibrary.consult(pool, window);
         require(liquidity >= minLiquidity, "TS: thin pool");
-        uint256 quote = OracleLibrary.getQuoteAtTick(tick, oneToken, token, stable);
-        return (FullMath.mulDiv(quote, 1e18, stableUnit), block.timestamp);
+        uint256 quote = OracleLibrary.getQuoteAtTick(tick, baseAmount, token, stable);
+        return (FullMath.mulDiv(quote, 1e18, quoteUnit), block.timestamp);
     }
 }

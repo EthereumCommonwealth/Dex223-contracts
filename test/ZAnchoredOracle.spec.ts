@@ -75,6 +75,12 @@ describe('AnchoredOracle', () => {
       expect(await oracle.getAmountOut(usdc, weth223, E18)).to.eq(1500n * 10n ** 6n)
     })
 
+    it('accepts a token created as ERC-223, configured under its ERC-20 wrapper', async () => {
+      const { oracle, weth, usdc, stranger, converter } = await loadFixture(fx)
+      await converter.setWrapper(stranger, weth)
+      expect(await oracle.getLiquidationAmountOut(usdc, stranger, E18)).to.eq(1500n * 10n ** 6n)
+    })
+
     it('refuses the Sepolia case: the pool held far above the market', async () => {
       const { oracle, weth, usdc, setPool } = await loadFixture(fx)
       await setPool(23149n)
@@ -150,52 +156,53 @@ describe('AnchoredOracle', () => {
   })
 
   describe('liquidation value', () => {
-    it('does not depend on the Dex223 pool', async () => {
-      const { oracle, weth, usdc, pools, setPool } = await loadFixture(fx)
+    it('uses a fresh feed whatever the Dex223 pool and the second source do', async () => {
+      const { oracle, weth, usdc, pools, setPool, ethFeed, ethSecond } = await loadFixture(fx)
+      const value = () => oracle.getLiquidationAmountOut(usdc, weth, E18)
       await setPool(23149n)
-      expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.eq(1500n * 10n ** 6n)
+      expect(await value()).to.eq(1500n * 10n ** 6n)
       await pools.setBroken(true)
-      expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.eq(1500n * 10n ** 6n)
-    })
-
-    it('waits out the grace period, then takes the lower price for collateral', async () => {
-      const { oracle, weth, usdc, ethFeed, ethSecond } = await loadFixture(fx)
-      await ethSecond.set(usd18(1000))
-      await expect(oracle.getLiquidationAmountOut(usdc, weth, E18)).to.be.revertedWith('AO: liquidation grace')
-      await oracle.poke(weth)
-      await expect(oracle.getLiquidationAmountOut(usdc, weth, E18)).to.be.revertedWith('AO: liquidation grace')
-      await pokeFor(oracle, weth, GRACE)
-      expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.eq(1000n * 10n ** 6n)
+      expect(await value()).to.eq(1500n * 10n ** 6n)
+      await ethSecond.set(usd18(300))
+      expect(await value()).to.eq(1500n * 10n ** 6n)
+      await ethSecond.setBroken(true)
+      expect(await value()).to.eq(1500n * 10n ** 6n)
+      // A crash the second source has not caught up with.
+      await ethSecond.setBroken(false)
       await ethFeed.set(usd8(900))
-      await ethSecond.set(usd18(1000))
-      expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.eq(900n * 10n ** 6n)
+      expect(await value()).to.eq(900n * 10n ** 6n)
     })
 
-    it('takes the higher price for the debt asset, so the position is valued lower', async () => {
-      const { oracle, weth, usdc, ethSecond } = await loadFixture(fx)
-      await ethSecond.set(usd18(2000))
-      await pokeFor(oracle, weth, GRACE)
-      // 1,000 USDC of collateral against a WETH debt: 0.5 WETH at $2,000, not 0.667 at $1,500.
-      expect(await oracle.getLiquidationAmountOut(weth, usdc, 1000n * 10n ** 6n)).to.eq(E18 / 2n)
-    })
-
-    it('uses whichever source still works, and reverts when none does', async () => {
+    it('uses the second source once the feed has been down for the grace period', async () => {
       const { oracle, weth, usdc, ethFeed, ethSecond } = await loadFixture(fx)
       await ethFeed.setBroken(true)
+      const value = () => oracle.getLiquidationAmountOut(usdc, weth, E18)
+      await expect(value()).to.be.revertedWith('AO: liquidation grace')
+      await oracle.poke(weth)
+      await expect(value()).to.be.revertedWith('AO: liquidation grace')
       await pokeFor(oracle, weth, GRACE)
       await ethSecond.set(usd18(1450))
-      expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.eq(1450n * 10n ** 6n)
+      expect(await value()).to.eq(1450n * 10n ** 6n)
+      expect(await oracle.getLiquidationAmountOut(weth, usdc, 725n * 10n ** 6n)).to.eq(E18 / 2n)
       await ethSecond.setBroken(true)
-      await expect(oracle.getLiquidationAmountOut(usdc, weth, E18)).to.be.revertedWith('AO: no working source')
+      await expect(value()).to.be.revertedWith('AO: no working source')
       await ethFeed.setBroken(false)
       await ethFeed.set(usd8(1480))
-      expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.eq(1480n * 10n ** 6n)
+      expect(await value()).to.eq(1480n * 10n ** 6n)
+    })
+
+    it('has no price for a token without a second source while its feed is down', async () => {
+      const { oracle, weth, usdc, usdcFeed } = await loadFixture(fx)
+      await usdcFeed.setBroken(true)
+      await pokeFor(oracle, usdc, GRACE)
+      await expect(oracle.getLiquidationAmountOut(usdc, weth, E18)).to.be.revertedWith('AO: no working source')
     })
 
     it('starts the grace period over after a gap in the pokes', async () => {
-      const { oracle, weth, usdc, ethSecond } = await loadFixture(fx)
-      await ethSecond.setBroken(true)
+      const { oracle, weth, usdc, ethFeed, ethSecond } = await loadFixture(fx)
+      await ethFeed.setBroken(true)
       await pokeFor(oracle, weth, GRACE)
+      await ethSecond.set(usd18(1500))
       expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.be.gt(0n)
       await time.increase(15 * 60 + 60)
       await expect(oracle.getLiquidationAmountOut(usdc, weth, E18)).to.be.revertedWith('AO: liquidation grace')
@@ -203,17 +210,16 @@ describe('AnchoredOracle', () => {
       await expect(oracle.getLiquidationAmountOut(usdc, weth, E18)).to.be.revertedWith('AO: liquidation grace')
     })
 
-    it('a poke while the sources agree clears the record', async () => {
-      const { oracle, weth, usdc, weth223, ethSecond, ethFeed, other } = await loadFixture(fx)
-      await ethSecond.set(usd18(1000))
+    it('a poke while the feed works clears the record; a bad second source starts none', async () => {
+      const { oracle, weth, weth223, ethSecond, ethFeed, other } = await loadFixture(fx)
+      await ethSecond.setBroken(true)
+      await expect(oracle.poke(weth)).to.not.emit(oracle, 'IncidentSeen')
+      await ethFeed.setBroken(true)
       await expect(oracle.connect(other).poke(weth223)).to.emit(oracle, 'IncidentSeen')
-      await ethSecond.set(usd18(1500))
+      expect((await oracle.incidents(weth)).since).to.be.gt(0n)
+      await ethFeed.setBroken(false)
       await expect(oracle.poke(weth)).to.emit(oracle, 'IncidentCleared').withArgs(weth)
       expect((await oracle.incidents(weth)).since).to.eq(0n)
-      await expect(oracle.poke(weth)).to.not.emit(oracle, 'IncidentCleared')
-      await ethFeed.setBroken(true)
-      await time.increase(GRACE)
-      await expect(oracle.getLiquidationAmountOut(usdc, weth, E18)).to.be.revertedWith('AO: liquidation grace')
     })
 
     it('refuses an unsupported token and a poke for one', async () => {
@@ -239,13 +245,48 @@ describe('AnchoredOracle', () => {
       expect(await oracle.owner()).to.eq(other.address)
     })
 
-    it('refuses a token whose sources do not agree now, and keeps the old config', async () => {
-      const { oracle, weth, usdc, ethFeed, ethSecond } = await loadFixture(fx)
+    it('refuses a token whose sources do not agree now', async () => {
+      const { oracle, stranger, ethFeed, ethSecond } = await loadFixture(fx)
       await ethSecond.set(usd18(1000))
-      await expect(oracle.setToken(weth, 18, ethFeed.target, 2 * HOUR, ethSecond.target, HOUR, 200)).to.be.revertedWith('AO: sources not ready')
-      expect((await oracle.tokens(weth)).feedMaxAge).to.eq(BigInt(HOUR))
-      await ethSecond.set(usd18(1500))
-      expect(await oracle.status(usdc, weth)).to.eq(Status.Ok)
+      await expect(oracle.setToken(stranger, 18, ethFeed.target, HOUR, ethSecond.target, HOUR, 200)).to.be.revertedWith('AO: sources not ready')
+      expect((await oracle.tokens(stranger)).feed).to.eq(ethers.ZeroAddress)
+    })
+
+    it('refuses decimals that differ from what the token reports', async () => {
+      const { oracle, usdcFeed } = await loadFixture(fx)
+      const six = await deploy('MockDecimalsToken', 6)
+      await expect(oracle.setToken(six.target, 18, usdcFeed.target, HOUR, ethers.ZeroAddress, 0, 0)).to.be.revertedWith('AO: bad decimals')
+      await oracle.setToken(six.target, 6, usdcFeed.target, HOUR, ethers.ZeroAddress, 0, 0)
+    })
+
+    it('a stolen owner key cannot reprice a configured token at once', async () => {
+      const { oracle, weth, usdc, ethFeed } = await loadFixture(fx)
+      const fake = await deploy('MockUsdFeed', 8, usd8(1))
+      const change = () => oracle.setToken(weth, 18, fake.target, HOUR, ethers.ZeroAddress, 0, 0)
+      await expect(change()).to.emit(oracle, 'ChangeQueued')
+      expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.eq(1500n * 10n ** 6n)
+      await expect(change()).to.be.revertedWith('AO: change waiting')
+      await time.increase(2 * 86_400)
+      // A different change has to wait for itself.
+      await expect(oracle.setToken(weth, 18, fake.target, 2 * HOUR, ethers.ZeroAddress, 0, 0)).to.emit(oracle, 'ChangeQueued')
+      expect((await oracle.tokens(weth)).feed).to.eq(ethFeed.target)
+      await fake.set(usd8(1))
+      await change()
+      expect((await oracle.tokens(weth)).feed).to.eq(fake.target)
+    })
+
+    it('a queued change can be cancelled, and lapses when it is not carried out', async () => {
+      const { oracle, other, weth, ethFeed } = await loadFixture(fx)
+      const change = () => oracle.setToken(weth, 18, ethFeed.target, 2 * HOUR, ethers.ZeroAddress, 0, 0)
+      const receipt = await (await change()).wait()
+      const id = receipt.logs[0].args.id
+      await expect(oracle.connect(other).cancelChange(id)).to.be.revertedWith('AO: not owner')
+      await expect(oracle.cancelChange(id)).to.emit(oracle, 'ChangeCancelled').withArgs(id)
+      await expect(oracle.cancelChange(id)).to.be.revertedWith('AO: not queued')
+      await time.increase(3 * 86_400)
+      await expect(change()).to.emit(oracle, 'ChangeQueued')
+      await time.increase(9 * 86_400 + 60)
+      await expect(change()).to.emit(oracle, 'ChangeQueued')
     })
 
     it('checks its limits', async () => {
@@ -275,10 +316,17 @@ describe('AnchoredOracle', () => {
       await expect(F.deploy(pools.target, converter.target, 86_401, 500)).to.be.revertedWith('AO: bad grace')
     })
 
-    it('a removed token has no price', async () => {
-      const { oracle, weth, usdc, stranger } = await loadFixture(fx)
+    it('removes a token after the delay, and adding it back waits too', async () => {
+      const { oracle, weth, usdc, stranger, ethFeed, usdcFeed } = await loadFixture(fx)
       await oracle.removeToken(weth)
+      expect((await oracle.tokens(weth)).feed).to.eq(ethFeed.target)
+      await time.increase(2 * 86_400)
+      await expect(oracle.removeToken(weth)).to.emit(oracle, 'TokenRemoved').withArgs(weth)
+      await usdcFeed.set(usd8(1))
       await expect(oracle.getAmountOut(usdc, weth, E18)).to.be.revertedWith('AO: no feed')
+      await ethFeed.set(usd8(1500))
+      await expect(oracle.setToken(weth, 18, ethFeed.target, HOUR, ethers.ZeroAddress, 0, 0)).to.emit(oracle, 'ChangeQueued')
+      expect((await oracle.tokens(weth)).feed).to.eq(ethers.ZeroAddress)
       await expect(oracle.removeToken(stranger)).to.be.revertedWith('AO: unknown token')
     })
 
@@ -411,6 +459,15 @@ describe('UniswapV3TwapSource', () => {
       expect(price).to.be.closeTo(usd18(1500), usd18(0.3))
       expect(updatedAt).to.eq(BigInt(await time.latest()))
       await expect(source.priceUsd(usdc.target)).to.be.revertedWith('TS: other token')
+    }
+  })
+
+  it('prices a token far below one cent without rounding it away', async () => {
+    const { weth, pool } = await pair(true)
+    const source = await deploy('UniswapV3TwapSource', pool.target, weth.target, WINDOW, L / 2n)
+    for (const price of [0.0000129, 0.0000005]) {
+      await pool.set(Math.round(Math.log(price * 1e6 / 1e18) / Math.log(1.0001)), L, 2 * WINDOW)
+      expect(Number((await source.priceUsd(weth.target))[0]) / 1e18).to.be.closeTo(price, price / 5000)
     }
   })
 
