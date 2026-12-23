@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: BUSL-1.1
+pragma solidity ^0.7.6;
+
+import "../interfaces/ITokenConverter.sol";
+import "../libraries/FullMath.sol";
+
+interface IAggregatorV3 {
+    function decimals() external view returns (uint8);
+    function latestRoundData()
+        external
+        view
+        returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound);
+}
+
+/// A second, independent USD price for a token. See UniswapV3TwapSource.
+interface IUsdPriceSource {
+    /// @return priceE18 USD per whole token, 18 decimals. Reverts, or returns 0, when it has no price.
+    /// @return updatedAt when that price was true
+    function priceUsd(address token) external view returns (uint256 priceE18, uint256 updatedAt);
+}
+
+/// The two functions of Dex223Oracle.sol that the margin module calls.
+interface IDex223PoolOracle {
+    function getAmountOut(address buy, address sell, uint256 amountToSell) external view returns (uint256);
+    function findPoolWithHighestLiquidity(address tokenA, address tokenB)
+        external
+        view
+        returns (address poolAddress, uint128 liquidity, uint24 fee);
+}
+
+/// @title Oracle that values collateral at outside prices and uses Dex223's own pools only as a check
+/// @notice Dex223Oracle.sol prices a pair from Dex223 pools alone. Its TWAP defeats a price moved for a
+///         moment, not one held for longer than the window: on Sepolia, WETH sat at $23,149 for weeks with
+///         ETH near $1,500. Here the price is each token's Chainlink feed, and it counts only while a second
+///         source agrees with it and Dex223's own pool is close to it.
+/// @dev Two valuations, because refusing to answer is safe for one use and unsafe for the other:
+///      - getAmountOut is strict. It reverts unless every check passes. For anything that adds risk: a new
+///        loan, or taking collateral out.
+///      - getLiquidationAmountOut keeps answering when a check fails. Dex223's own pool cannot stop or move
+///        it, because anyone with capital can move that pool. When the outside sources fail or disagree it
+///        waits out `liquidationGrace`, then takes the value that is lower for the position.
+///      A token with no feed has no price here, so it cannot be collateral or a loan asset.
+///      The margin module today calls getAmountOut for liquidations and closing as well. It needs a new
+///      version that calls getLiquidationAmountOut there before this contract is used as its oracle.
+contract AnchoredOracle {
+    enum Status { Ok, NoFeed, FeedDown, SecondDown, SecondDisagrees, PoolDown, PoolDisagrees }
+
+    struct TokenConfig {
+        address token;             // the ERC-20 address this config is stored under
+        address feed;              // Chainlink-style TOKEN / USD aggregator. Zero: token not supported.
+        uint32 feedMaxAge;         // seconds after which the feed's answer is stale: its heartbeat plus slack
+        uint8 feedDecimals;
+        uint8 tokenDecimals;
+        address second;            // IUsdPriceSource. Zero: no second source is required for this token.
+        uint32 secondMaxAge;
+        uint16 maxDeviationBps;    // largest accepted gap between the two, as a share of the feed's price
+    }
+
+    struct Incident {
+        uint64 since;              // first poke() that saw the token's sources down or apart
+        uint64 lastSeen;           // latest one
+    }
+
+    uint256 private constant BPS = 10000;
+    uint256 private constant MAX_PRICE_E18 = 1e36;
+    uint8 private constant MAX_DECIMALS = 24;
+    uint32 private constant MAX_AGE = 2 days;
+    uint16 private constant MAX_DEVIATION_BPS = 2000;
+    /// @notice An incident counts as continuous only while pokes are at most this far apart, so a record
+    ///         left over from an old one cannot skip the grace period of a new one.
+    uint256 public constant INCIDENT_GAP = 15 minutes;
+
+    IDex223PoolOracle public immutable poolOracle;
+    ITokenStandardConverter public immutable converter;
+    /// @notice How long the outside sources must have been failing before liquidations use the lower value.
+    uint256 public immutable liquidationGrace;
+
+    /// @notice Largest accepted gap between a pair's outside price and Dex223's own pool TWAP.
+    uint16 public maxPoolDeviationBps;
+
+    mapping(address => TokenConfig) public tokens;
+    mapping(address => Incident) public incidents;
+
+    address public owner;
+    address public pendingOwner;
+
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    event TokenSet(address indexed token, address feed, uint32 feedMaxAge, address second, uint32 secondMaxAge, uint16 maxDeviationBps);
+    event TokenRemoved(address indexed token);
+    event MaxPoolDeviationSet(uint16 bps);
+    event IncidentSeen(address indexed token, Status status, uint64 since);
+    event IncidentCleared(address indexed token);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "AO: not owner");
+        _;
+    }
+
+    constructor(address _poolOracle, address _converter, uint256 _liquidationGrace, uint16 _maxPoolDeviationBps) {
+        require(_hasCode(_poolOracle) && _hasCode(_converter), "AO: not a contract");
+        require(_liquidationGrace >= INCIDENT_GAP && _liquidationGrace <= 1 days, "AO: bad grace");
+        poolOracle = IDex223PoolOracle(_poolOracle);
+        converter = ITokenStandardConverter(_converter);
+        liquidationGrace = _liquidationGrace;
+        _setMaxPoolDeviation(_maxPoolDeviationBps);
+        owner = msg.sender;
+        emit OwnershipTransferred(address(0), msg.sender);
+    }
+
+    /* Owner */
+
+    function transferOwnership(address newOwner) external onlyOwner {
+        require(newOwner != address(0), "AO: zero owner");
+        pendingOwner = newOwner;
+        emit OwnershipTransferStarted(owner, newOwner);
+    }
+
+    function acceptOwnership() external {
+        require(msg.sender == pendingOwner, "AO: not pending owner");
+        emit OwnershipTransferred(owner, msg.sender);
+        owner = msg.sender;
+        pendingOwner = address(0);
+    }
+
+    function setMaxPoolDeviation(uint16 bps) external onlyOwner {
+        _setMaxPoolDeviation(bps);
+    }
+
+    /// @notice Support `token` (its ERC-20 address; the ERC-223 version follows through the converter).
+    /// @dev Refused unless the sources answer and agree right now, so a wrong feed, a wrong decimals or a
+    ///      reversed pair shows up here and not at the first loan.
+    function setToken(
+        address token,
+        uint8 tokenDecimals,
+        address feed,
+        uint32 feedMaxAge,
+        address second,
+        uint32 secondMaxAge,
+        uint16 maxDeviationBps
+    ) external onlyOwner {
+        require(token != address(0) && _hasCode(feed), "AO: not a contract");
+        require(tokenDecimals <= MAX_DECIMALS, "AO: bad decimals");
+        require(feedMaxAge > 0 && feedMaxAge <= MAX_AGE, "AO: bad age");
+        if (second != address(0)) {
+            require(_hasCode(second), "AO: not a contract");
+            require(secondMaxAge > 0 && secondMaxAge <= MAX_AGE, "AO: bad age");
+            require(maxDeviationBps > 0 && maxDeviationBps <= MAX_DEVIATION_BPS, "AO: bad deviation");
+        } else {
+            require(secondMaxAge == 0 && maxDeviationBps == 0, "AO: no second source");
+        }
+        uint8 feedDecimals = IAggregatorV3(feed).decimals();
+        require(feedDecimals <= MAX_DECIMALS, "AO: bad decimals");
+
+        tokens[token] = TokenConfig(token, feed, feedMaxAge, feedDecimals, tokenDecimals, second, secondMaxAge, maxDeviationBps);
+        delete incidents[token];
+        (Status status, , ) = _tokenPrices(tokens[token]);
+        require(status == Status.Ok, "AO: sources not ready");
+        emit TokenSet(token, feed, feedMaxAge, second, secondMaxAge, maxDeviationBps);
+    }
+
+    /// @notice Stop pricing `token`. Every position holding it can then be neither valued nor liquidated,
+    ///         so close those first.
+    function removeToken(address token) external onlyOwner {
+        require(tokens[token].feed != address(0), "AO: unknown token");
+        delete tokens[token];
+        delete incidents[token];
+        emit TokenRemoved(token);
+    }
+
+    /* Valuation */
+
+    /// @notice Value of `amountToSell` units of `sell` in units of `buy`, rounded down. Reverts unless the
+    ///         outside sources and Dex223's own pool all agree.
+    function getAmountOut(address buy, address sell, uint256 amountToSell) external view returns (uint256) {
+        require(amountToSell > 0, "AO: zero amount");
+        (Status status, uint256 out) = _strict(buy, sell, amountToSell);
+        _requireOk(status);
+        return out;
+    }
+
+    /// @notice As getAmountOut, for liquidations: it does not stop because Dex223's own pool is off, and
+    ///         once the outside sources have been failing for `liquidationGrace` it returns the lowest value
+    ///         the working ones support. Reverts during the grace period, and when a token has no working
+    ///         source at all.
+    function getLiquidationAmountOut(address buy, address sell, uint256 amountToSell) external view returns (uint256) {
+        require(amountToSell > 0, "AO: zero amount");
+        (address buy20, address sell20) = _pair(buy, sell);
+        TokenConfig memory b = tokens[buy20];
+        TokenConfig memory s = tokens[sell20];
+        (Status bs, uint256 bLow, uint256 bHigh, uint256 bFeed) = _range(b);
+        (Status ss, uint256 sLow, , uint256 sFeed) = _range(s);
+
+        if (bs == Status.Ok && ss == Status.Ok) return _value(amountToSell, s, sFeed, b, bFeed);
+        require(bs != Status.NoFeed && ss != Status.NoFeed, "AO: no feed");
+        require(bs == Status.Ok || _graceOver(buy20), "AO: liquidation grace");
+        require(ss == Status.Ok || _graceOver(sell20), "AO: liquidation grace");
+        // A healthy token keeps its feed price; only the one in trouble is taken at its worse end.
+        uint256 sellPrice = ss == Status.Ok ? sFeed : sLow;
+        uint256 buyPrice = bs == Status.Ok ? bFeed : bHigh;
+        require(sellPrice > 0 && buyPrice > 0, "AO: no working source");
+        return _value(amountToSell, s, sellPrice, b, buyPrice);
+    }
+
+    /// @notice Why getAmountOut would refuse this pair now, or Ok. For the app, the bots and monitoring.
+    function status(address buy, address sell) external view returns (Status s) {
+        (s, ) = _strict(buy, sell, 1);
+    }
+
+    /// @notice The pool a forced sale goes through. Unchanged: Dex223Oracle.sol picks it.
+    function findPoolWithHighestLiquidity(address tokenA, address tokenB)
+        external
+        view
+        returns (address poolAddress, uint128 liquidity, uint24 fee)
+    {
+        return poolOracle.findPoolWithHighestLiquidity(tokenA, tokenB);
+    }
+
+    /// @notice Record whether `token`'s outside sources are failing. Anyone may call it. The grace period
+    ///         counts from the first of a run of calls at most INCIDENT_GAP apart, so a liquidator has to
+    ///         keep calling it for as long as the trouble lasts.
+    function poke(address token) external {
+        address token20 = _erc20Of(token);
+        TokenConfig memory c = tokens[token20];
+        require(c.feed != address(0), "AO: no feed");
+        (Status s, , ) = _tokenPrices(c);
+        Incident storage incident = incidents[token20];
+        if (s == Status.Ok) {
+            if (incident.since != 0) {
+                delete incidents[token20];
+                emit IncidentCleared(token20);
+            }
+            return;
+        }
+        if (incident.since == 0 || block.timestamp - incident.lastSeen > INCIDENT_GAP) {
+            incident.since = uint64(block.timestamp);
+        }
+        incident.lastSeen = uint64(block.timestamp);
+        emit IncidentSeen(token20, s, incident.since);
+    }
+
+    /* Internal */
+
+    function _strict(address buy, address sell, uint256 amountToSell) internal view returns (Status, uint256 out) {
+        (address buy20, address sell20) = _pair(buy, sell);
+        TokenConfig memory b = tokens[buy20];
+        TokenConfig memory s = tokens[sell20];
+        (Status st, uint256 buyPrice, ) = _tokenPrices(b);
+        if (st != Status.Ok) return (st, 0);
+        uint256 sellPrice;
+        (st, sellPrice, ) = _tokenPrices(s);
+        if (st != Status.Ok) return (st, 0);
+
+        // The pool oracle values linearly in the amount, so a large round amount compares the two prices
+        // without the rounding a dust-sized position would add.
+        uint256 probe = 10 ** (uint256(s.tokenDecimals) + 9);
+        uint256 anchored = _value(probe, s, sellPrice, b, buyPrice);
+        try poolOracle.getAmountOut(buy, sell, probe) returns (uint256 pooled) {
+            if (!_close(anchored, pooled, maxPoolDeviationBps)) return (Status.PoolDisagrees, 0);
+        } catch {
+            return (Status.PoolDown, 0);
+        }
+        return (Status.Ok, _value(amountToSell, s, sellPrice, b, buyPrice));
+    }
+
+    /// @dev Both USD prices of a token, 18 decimals; 0 for a source that is down or not configured.
+    function _tokenPrices(TokenConfig memory c) internal view returns (Status, uint256 feedPrice, uint256 secondPrice) {
+        if (c.feed == address(0)) return (Status.NoFeed, 0, 0);
+        feedPrice = _feedPrice(c);
+        if (c.second == address(0)) return (feedPrice == 0 ? Status.FeedDown : Status.Ok, feedPrice, 0);
+        secondPrice = _secondPrice(c);
+        if (feedPrice == 0) return (Status.FeedDown, 0, secondPrice);
+        if (secondPrice == 0) return (Status.SecondDown, feedPrice, 0);
+        return (_close(feedPrice, secondPrice, c.maxDeviationBps) ? Status.Ok : Status.SecondDisagrees, feedPrice, secondPrice);
+    }
+
+    /// @dev Lowest and highest price among the working sources; 0 and 0 when none works.
+    function _range(TokenConfig memory c) internal view returns (Status s, uint256 low, uint256 high, uint256 feedPrice) {
+        uint256 secondPrice;
+        (s, feedPrice, secondPrice) = _tokenPrices(c);
+        if (feedPrice == 0) return (s, secondPrice, secondPrice, 0);
+        if (secondPrice == 0) return (s, feedPrice, feedPrice, feedPrice);
+        (low, high) = feedPrice < secondPrice ? (feedPrice, secondPrice) : (secondPrice, feedPrice);
+    }
+
+    function _feedPrice(TokenConfig memory c) internal view returns (uint256) {
+        try IAggregatorV3(c.feed).latestRoundData() returns (uint80, int256 answer, uint256, uint256 updatedAt, uint80) {
+            if (answer <= 0 || !_fresh(updatedAt, c.feedMaxAge)) return 0;
+            // Bounded before scaling, so the multiplication cannot overflow.
+            if (uint256(answer) > MAX_PRICE_E18) return 0;
+            uint256 price = FullMath.mulDiv(uint256(answer), 1e18, 10 ** uint256(c.feedDecimals));
+            return price > MAX_PRICE_E18 ? 0 : price;
+        } catch {
+            return 0;
+        }
+    }
+
+    function _secondPrice(TokenConfig memory c) internal view returns (uint256) {
+        try IUsdPriceSource(c.second).priceUsd(c.token) returns (uint256 price, uint256 updatedAt) {
+            return price > MAX_PRICE_E18 || !_fresh(updatedAt, c.secondMaxAge) ? 0 : price;
+        } catch {
+            return 0;
+        }
+    }
+
+    function _fresh(uint256 updatedAt, uint256 maxAge) internal view returns (bool) {
+        return updatedAt != 0 && updatedAt <= block.timestamp && block.timestamp - updatedAt <= maxAge;
+    }
+
+    function _close(uint256 base, uint256 other, uint256 bps) internal pure returns (bool) {
+        uint256 gap = base > other ? base - other : other - base;
+        // Rounded up, so a gap just past the limit is never let through.
+        if (base == 0 || gap > base) return false;
+        return FullMath.mulDivRoundingUp(gap, BPS, base) <= bps;
+    }
+
+    function _value(uint256 amount, TokenConfig memory s, uint256 sellPrice, TokenConfig memory b, uint256 buyPrice)
+        internal
+        pure
+        returns (uint256)
+    {
+        // Prices are at most 1e36 and 10**decimals at most 1e24, so both products fit.
+        return FullMath.mulDiv(amount, sellPrice * 10 ** uint256(b.tokenDecimals), buyPrice * 10 ** uint256(s.tokenDecimals));
+    }
+
+    function _graceOver(address token20) internal view returns (bool) {
+        Incident memory i = incidents[token20];
+        return i.since != 0 && block.timestamp - i.lastSeen <= INCIDENT_GAP && block.timestamp - i.since >= liquidationGrace;
+    }
+
+    function _pair(address buy, address sell) internal view returns (address buy20, address sell20) {
+        buy20 = _erc20Of(buy);
+        sell20 = _erc20Of(sell);
+        require(buy20 != sell20, "AO: identical tokens");
+    }
+
+    /// @dev The configured address for either version of a token.
+    function _erc20Of(address token) internal view returns (address) {
+        if (tokens[token].feed != address(0)) return token;
+        address origin = converter.getERC20OriginFor(token);
+        return origin == address(0) ? token : origin;
+    }
+
+    function _requireOk(Status s) internal pure {
+        if (s == Status.Ok) return;
+        if (s == Status.NoFeed) revert("AO: no feed");
+        if (s == Status.FeedDown) revert("AO: feed down");
+        if (s == Status.SecondDown) revert("AO: second source down");
+        if (s == Status.SecondDisagrees) revert("AO: sources disagree");
+        if (s == Status.PoolDown) revert("AO: no pool price");
+        revert("AO: pool price off");
+    }
+
+    function _setMaxPoolDeviation(uint16 bps) internal {
+        require(bps > 0 && bps <= MAX_DEVIATION_BPS, "AO: bad deviation");
+        maxPoolDeviationBps = bps;
+        emit MaxPoolDeviationSet(bps);
+    }
+
+    function _hasCode(address a) internal view returns (bool) {
+        uint256 size;
+        assembly { size := extcodesize(a) }
+        return size > 0;
+    }
+}
