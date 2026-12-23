@@ -16,7 +16,7 @@
  *
  * COLLECTOR, FACTORY and FROM_BLOCK default to `feeCollector`, `factory` and `block:factory` in
  * deployments/<network>.json. The RPC must serve eth_getLogs back to FROM_BLOCK; LOG_CHUNK (default
- * 10000) sets the block range per request. MIN_WEI (default 1) skips pools where neither side has
+ * 10000) sets the block range per request, halved whenever the RPC refuses it. MIN_WEI (default 1) skips pools where neither side has
  * accrued more than that many base units, since collectProtocol always leaves 1 behind. POOL_SOURCE=etherscan
  * reads PoolCreated events from the Etherscan v2 logs API (ETHERSCAN_API_KEY) instead of the RPC, for when
  * no available RPC serves eth_getLogs that far back. MAX_FEE_GWEI pins maxFeePerGas and the priority fee. BATCH (default
@@ -88,6 +88,35 @@ async function assertLogsServed(block: number) {
   fail(`could not confirm the RPC serves logs at block ${block}. Use an RPC that serves eth_getLogs back to FROM_BLOCK.`)
 }
 
+/// Providers cap the block range of eth_getLogs and change the cap without notice, with errors as vague as
+/// "invalid params". Halve the range until one is accepted and keep that size. A range still refused near
+/// MIN_LOG_CHUNK is a real failure: going lower would take thousands of requests per run.
+export const MIN_LOG_CHUNK = 500
+
+export async function logsInChunks<T>(
+  fromBlock: number,
+  toBlock: number,
+  chunk: number,
+  query: (from: number, to: number) => Promise<T[]>,
+): Promise<T[]> {
+  const out: T[] = []
+  let size = chunk
+  let from = fromBlock
+  while (from <= toBlock) {
+    const to = Math.min(from + size - 1, toBlock)
+    try {
+      out.push(...(await query(from, to)))
+      from = to + 1
+    } catch (e) {
+      const next = Math.floor((to - from + 1) / 2)
+      if (next < MIN_LOG_CHUNK) throw e
+      console.log(`eth_getLogs refused ${to - from + 1} blocks, trying ${next}`)
+      size = next
+    }
+  }
+  return out
+}
+
 /// Etherscan v2 logs API, paged by block: it returns at most 1000 logs per call.
 async function etherscanLogs(address: string, topic0: string, fromBlock: number, toBlock: number) {
   const key = process.env.ETHERSCAN_API_KEY ?? fail('POOL_SOURCE=etherscan needs ETHERSCAN_API_KEY')
@@ -143,11 +172,8 @@ export async function main() {
     }
   } else {
     await assertLogsServed(fromBlock)
-    for (let from = fromBlock; from <= latest; from += chunk) {
-      const to = Math.min(from + chunk - 1, latest)
-      const events = await factory.queryFilter(factory.filters.PoolCreated(), from, to)
-      for (const e of events) add((e as any).args)
-    }
+    const events = await logsInChunks(fromBlock, latest, chunk, (from, to) => factory.queryFilter(factory.filters.PoolCreated(), from, to))
+    for (const e of events) add((e as any).args)
   }
   console.log(`network ${network.name}, collector ${collectorAddr}, ${pools.length} pools (blocks ${fromBlock}..${latest})`)
 
