@@ -275,6 +275,40 @@ describe('AnchoredOracle', () => {
       expect((await oracle.tokens(weth)).feed).to.eq(fake.target)
     })
 
+    it('refuses the ERC-223 version of a configured token as if it were a new one', async () => {
+      const { oracle, weth, weth223, usdc, stranger, converter } = await loadFixture(fx)
+      const fake = await deploy('MockUsdFeed', 8, usd8(1))
+      const set = (t: string) => oracle.setToken(t, 18, fake.target, HOUR, ethers.ZeroAddress, 0, 0)
+      await expect(set(weth223)).to.be.revertedWith('AO: use the ERC-20 address')
+      await converter.setWrapper(stranger, weth)
+      await expect(set(stranger)).to.be.revertedWith('AO: use the ERC-20 address')
+      expect(await oracle.getLiquidationAmountOut(usdc, weth223, E18)).to.eq(1500n * 10n ** 6n)
+    })
+
+    it('after setup, a new token waits too', async () => {
+      const { oracle, other, stranger, ethFeed } = await loadFixture(fx)
+      await expect(oracle.connect(other).finishSetup()).to.be.revertedWith('AO: not owner')
+      await oracle.finishSetup()
+      const add = () => oracle.setToken(stranger, 18, ethFeed.target, HOUR, ethers.ZeroAddress, 0, 0)
+      await expect(add()).to.emit(oracle, 'ChangeQueued')
+      expect((await oracle.tokens(stranger)).feed).to.eq(ethers.ZeroAddress)
+      await time.increase(2 * 86_400)
+      await ethFeed.set(usd8(1500))
+      await expect(add()).to.emit(oracle, 'TokenSet')
+    })
+
+    it('replaces a feed at once when it has been down for the grace period', async () => {
+      const { oracle, weth, usdc, usdcFeed } = await loadFixture(fx)
+      await oracle.finishSetup()
+      const next = await deploy('MockUsdFeed', 8, usd8(1))
+      const replace = () => oracle.setToken(usdc, 6, next.target, 86_400, ethers.ZeroAddress, 0, 0)
+      await usdcFeed.setBroken(true)
+      await expect(replace()).to.emit(oracle, 'ChangeQueued')
+      await pokeFor(oracle, usdc, GRACE)
+      await expect(replace()).to.emit(oracle, 'TokenSet')
+      expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.eq(1500n * 10n ** 6n)
+    })
+
     it('a queued change can be cancelled, and lapses when it is not carried out', async () => {
       const { oracle, other, weth, ethFeed } = await loadFixture(fx)
       const change = () => oracle.setToken(weth, 18, ethFeed.target, 2 * HOUR, ethers.ZeroAddress, 0, 0)

@@ -91,6 +91,7 @@ contract AnchoredOracle {
     mapping(address => Incident) public incidents;
     /// @notice Tokens configured at any time, including removed ones.
     mapping(address => bool) public known;
+    bool public setupFinished;
     /// @notice When each pending change was queued, by change id (see ChangeQueued).
     mapping(bytes32 => uint256) public queuedAt;
 
@@ -103,6 +104,7 @@ contract AnchoredOracle {
     event TokenRemoved(address indexed token);
     event MaxPoolDeviationSet(uint16 bps);
     event ChangeQueued(address indexed token, bytes32 indexed id, uint256 readyAt);
+    event SetupFinished();
     event ChangeCancelled(bytes32 indexed id);
     event IncidentSeen(address indexed token, uint64 since);
     event IncidentCleared(address indexed token);
@@ -143,8 +145,11 @@ contract AnchoredOracle {
     }
 
     /// @notice Support `token` (its ERC-20 address; the ERC-223 version follows through the converter).
-    /// @dev Immediate for a new token. For one configured before, the first call only queues the change and
-    ///      the same call after CHANGE_DELAY carries it out, so nobody can reprice open positions at once.
+    /// @dev Immediate for a new token until finishSetup. After that, and for any token configured before, the
+    ///      first call only queues the change and the same call after CHANGE_DELAY carries it out, so nobody
+    ///      can reprice open positions, or add a worthless token that a live order accepts, at once.
+    ///      Check the feed's aggregator before adding it: one that stops at a minimum or maximum answer keeps
+    ///      reporting that limit as a fresh price.
     ///      Refused unless the sources answer and agree at that moment.
     function setToken(
         address token,
@@ -166,7 +171,12 @@ contract AnchoredOracle {
             require(secondMaxAge == 0 && maxDeviationBps == 0, "AO: no second source");
         }
         _checkDecimals(token, tokenDecimals);
-        if (known[token] && !_changeReady(token, keccak256(abi.encode(
+        // The other version of a configured token is not a new token: its own entry would be read first.
+        address erc20 = _erc20VersionOf(token);
+        require(erc20 == address(0) || !known[erc20], "AO: use the ERC-20 address");
+        // A feed that has been down for the grace period is replaced at once, or positions stay stuck.
+        bool delayed = (setupFinished || known[token]) && !_graceOver(token);
+        if (delayed && !_changeReady(token, keccak256(abi.encode(
             "set", token, tokenDecimals, feed, feedMaxAge, second, secondMaxAge, maxDeviationBps
         )))) return;
         _store(token, tokenDecimals, feed, feedMaxAge, second, secondMaxAge, maxDeviationBps);
@@ -200,6 +210,12 @@ contract AnchoredOracle {
         delete tokens[token];
         delete incidents[token];
         emit TokenRemoved(token);
+    }
+
+    /// @notice From now on new tokens wait CHANGE_DELAY as well. Call it before the first order. One way.
+    function finishSetup() external onlyOwner {
+        setupFinished = true;
+        emit SetupFinished();
     }
 
     function cancelChange(bytes32 id) external onlyOwner {
@@ -383,10 +399,15 @@ contract AnchoredOracle {
     /// @dev The configured address for either version of a token.
     function _erc20Of(address token) internal view returns (address) {
         if (tokens[token].feed != address(0)) return token;
-        address erc20 = converter.getERC20OriginFor(token);
+        address erc20 = _erc20VersionOf(token);
+        return erc20 == address(0) ? token : erc20;
+    }
+
+    /// @dev The ERC-20 address of an ERC-223 token, or zero.
+    function _erc20VersionOf(address token) internal view returns (address erc20) {
+        erc20 = converter.getERC20OriginFor(token);
         // A token created as ERC-223 has an ERC-20 wrapper instead of an ERC-20 origin.
         if (erc20 == address(0)) erc20 = converter.getERC20WrapperFor(token);
-        return erc20 == address(0) ? token : erc20;
     }
 
     function _requireOk(Status s) internal pure {
