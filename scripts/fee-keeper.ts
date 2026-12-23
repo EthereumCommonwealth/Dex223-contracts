@@ -96,13 +96,13 @@ export const MIN_LOG_CHUNK = 500
 /// Rate limits, timeouts and dropped connections say nothing about the range, so the same range is tried
 /// again after a pause. If it keeps failing it is halved, since some RPCs time out on ranges they dislike.
 const RETRY_WAITS_MS = [1_000, 3_000, 9_000]
-const TRANSIENT = /\b429\b|too many requests|rate limit|time(d)?[ -]?out|ECONN|EPIPE|EAI_AGAIN|socket|network error|fetch failed|\b50[234]\b|bad gateway|service unavailable/i
+const TRANSIENT = /\b429\b|too many requests|rate limit|time(d)?[ -]?out|ECONN|EPIPE|EAI_AGAIN|socket|network error|fetch failed|\b50[234]\b|bad gateway|service unavailable|gateway time|invalid json-rpc response|HH108|cannot connect to the network/i
 
 /// RPC errors can quote the RPC URL, which may carry an API key.
 const redactUrls = (text: string) => text.replace(/\b(https?|wss?):\/\/\S+/gi, '<url>')
 
 const errorText = (e: any): string =>
-  [e?.code, e?.shortMessage ?? e?.message ?? String(e)].filter((x) => x !== undefined).join(' ').split('\n')[0]
+  redactUrls([e?.code, e?.shortMessage ?? e?.message ?? String(e)].filter((x) => x !== undefined).join(' '))
 
 export async function logsInChunks<T>(
   fromBlock: number,
@@ -123,8 +123,9 @@ export async function logsInChunks<T>(
       from = to + 1
       retries = 0
     } catch (e) {
-      const why = redactUrls(errorText(e))
-      if (TRANSIENT.test(why) && retries < RETRY_WAITS_MS.length) {
+      const text = errorText(e)
+      const why = text.split('\n')[0].slice(0, 200)
+      if (TRANSIENT.test(text) && retries < RETRY_WAITS_MS.length) {
         const wait = RETRY_WAITS_MS[retries++]
         console.log(`eth_getLogs failed for ${to - from + 1} blocks (${why}), same range again in ${wait / 1000}s`)
         await pause(wait)

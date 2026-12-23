@@ -33,7 +33,7 @@ describe('fee keeper log ranges', () => {
   it('retries a rate limit or timeout at the same size, after a pause', async () => {
     const calls: number[] = []
     const waits: number[] = []
-    const flaky = ['Too Many Requests', 'Headers Timeout Error']
+    const flaky = ['Too Many Requests', 'Invalid JSON-RPC response received: <html>\n<title>502 Bad Gateway</title>']
     const query = async (from: number, to: number) => {
       const error = flaky.shift()
       calls.push(to - from + 1)
