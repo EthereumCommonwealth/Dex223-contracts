@@ -16,7 +16,7 @@
  *
  * COLLECTOR, FACTORY and FROM_BLOCK default to `feeCollector`, `factory` and `block:factory` in
  * deployments/<network>.json. The RPC must serve eth_getLogs back to FROM_BLOCK; LOG_CHUNK (default
- * 10000) sets the block range per request. MIN_WEI (default 1) skips pools where neither side has
+ * 10000) sets the block range per request, halved whenever the RPC refuses it. MIN_WEI (default 1) skips pools where neither side has
  * accrued more than that many base units, since collectProtocol always leaves 1 behind. POOL_SOURCE=etherscan
  * reads PoolCreated events from the Etherscan v2 logs API (ETHERSCAN_API_KEY) instead of the RPC, for when
  * no available RPC serves eth_getLogs that far back. MAX_FEE_GWEI pins maxFeePerGas and the priority fee. BATCH (default
@@ -88,6 +88,59 @@ async function assertLogsServed(block: number) {
   fail(`could not confirm the RPC serves logs at block ${block}. Use an RPC that serves eth_getLogs back to FROM_BLOCK.`)
 }
 
+/// Providers cap the block range of eth_getLogs and change the cap without notice, with errors as vague as
+/// "invalid params". Halve the range until one is accepted and keep that size. A range still refused near
+/// MIN_LOG_CHUNK is a real failure: going lower would take thousands of requests per run.
+export const MIN_LOG_CHUNK = 500
+
+/// Rate limits, timeouts and dropped connections say nothing about the range, so the same range is tried
+/// again after a pause. If it keeps failing it is halved, since some RPCs time out on ranges they dislike.
+const RETRY_WAITS_MS = [1_000, 3_000, 9_000]
+const TRANSIENT = /\b429\b|too many requests|rate limit|time(d)?[ -]?out|ECONN|EPIPE|EAI_AGAIN|socket|network error|fetch failed|\b50[234]\b|bad gateway|service unavailable|gateway time|invalid json-rpc response|HH108|cannot connect to the network/i
+
+/// RPC errors can quote the RPC URL, which may carry an API key.
+const redactUrls = (text: string) => text.replace(/\b(https?|wss?):\/\/\S+/gi, '<url>')
+
+const errorText = (e: any): string =>
+  redactUrls([e?.code, e?.shortMessage ?? e?.message ?? String(e)].filter((x) => x !== undefined).join(' '))
+
+export async function logsInChunks<T>(
+  fromBlock: number,
+  toBlock: number,
+  chunk: number,
+  query: (from: number, to: number) => Promise<T[]>,
+  pause: (ms: number) => Promise<unknown> = (ms) => new Promise((done) => setTimeout(done, ms)),
+): Promise<T[]> {
+  if (!Number.isInteger(chunk) || chunk < 1) fail('LOG_CHUNK must be a positive integer')
+  const out: T[] = []
+  let retries = 0
+  let size = chunk
+  let from = fromBlock
+  while (from <= toBlock) {
+    const to = Math.min(from + size - 1, toBlock)
+    try {
+      out.push(...(await query(from, to)))
+      from = to + 1
+      retries = 0
+    } catch (e) {
+      const text = errorText(e)
+      const why = text.split('\n')[0].slice(0, 200)
+      if (TRANSIENT.test(text) && retries < RETRY_WAITS_MS.length) {
+        const wait = RETRY_WAITS_MS[retries++]
+        console.log(`eth_getLogs failed for ${to - from + 1} blocks (${why}), same range again in ${wait / 1000}s`)
+        await pause(wait)
+        continue
+      }
+      retries = 0
+      const next = Math.floor((to - from + 1) / 2)
+      if (next < MIN_LOG_CHUNK) throw e
+      console.log(`eth_getLogs refused ${to - from + 1} blocks (${why}), trying ${next}`)
+      size = next
+    }
+  }
+  return out
+}
+
 /// Etherscan v2 logs API, paged by block: it returns at most 1000 logs per call.
 async function etherscanLogs(address: string, topic0: string, fromBlock: number, toBlock: number) {
   const key = process.env.ETHERSCAN_API_KEY ?? fail('POOL_SOURCE=etherscan needs ETHERSCAN_API_KEY')
@@ -143,11 +196,8 @@ export async function main() {
     }
   } else {
     await assertLogsServed(fromBlock)
-    for (let from = fromBlock; from <= latest; from += chunk) {
-      const to = Math.min(from + chunk - 1, latest)
-      const events = await factory.queryFilter(factory.filters.PoolCreated(), from, to)
-      for (const e of events) add((e as any).args)
-    }
+    const events = await logsInChunks(fromBlock, latest, chunk, (from, to) => factory.queryFilter(factory.filters.PoolCreated(), from, to))
+    for (const e of events) add((e as any).args)
   }
   console.log(`network ${network.name}, collector ${collectorAddr}, ${pools.length} pools (blocks ${fromBlock}..${latest})`)
 
