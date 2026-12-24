@@ -71,7 +71,8 @@ of it. Approve the base asset to the module first.
   be valued, so it can be neither liquidated nor, unless its base asset covers the debt, closed.
 - After the deadline of an unpaid loan the lender may also buy without a freeze, but only as much as the
   base asset still lacks to cover the debt. Send `liquidateBuy` and `positionClose` in one `multicall`,
-  because interest runs on. During a live freeze the lender uses `liquidateBuy` and `liquidate` like anyone else.
+  because interest runs on. During a live freeze the lender uses `liquidateBuy` and `liquidate` like anyone else;
+  if the position has recovered meanwhile (`MM23`), put `unfreeze` before `liquidateBuy` and `positionClose`.
 - New loans, deposits of other tokens and an owner's swaps into another token need the oracle's strict price.
   An owner may always swap the last other holding completely back to the base asset, and may sell any part
   of a holding into the base asset for at least 97% of the liquidation price.

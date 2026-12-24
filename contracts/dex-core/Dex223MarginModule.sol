@@ -1162,7 +1162,8 @@ contract MarginModule is IOrderParams
     ///
     /// The lender may also buy from an expired loan that is not repaid, without a freeze, but only as much as
     /// the base asset still lacks to cover the debt, and then close it (in one multicall, as interest runs on).
-    /// During a live freeze the lender buys like anyone else. Without this,
+    /// During a live freeze the lender buys like anyone else, or calls
+    /// unfreeze() first in the same multicall if the position has recovered. Without this,
     /// a healthy position could not be closed while the pool is off.
     function liquidateBuy(uint256 positionId, address asset, uint256 amount) public {
         _liquidateStep(positionId, asset, amount, true);
