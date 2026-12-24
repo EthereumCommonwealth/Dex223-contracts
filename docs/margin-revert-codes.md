@@ -51,3 +51,9 @@ next number, and a removed one is not reused.
 open positions) and a keeper (`orderLiquidationKeeper`). Once a position is worth less than its debt
 (`positionUnderwaterSince` is set by `liquidate()`), only the lender or its keeper may complete the
 liquidation for 24 hours; inside the 10% buffer and after the window, anyone may.
+
+`MM02` is also the constructor's answer to an oracle whose `liquidationGrace` is zero. An oracle without
+that function (`Dex223Oracle` on its own) makes the deployment revert without a code.
+
+`liquidateBuy` uses the same codes as `liquidateStep`: `MM23`, `MM25`, `MM26`, `MM34` (payment refused by the
+token) and `MM38`.

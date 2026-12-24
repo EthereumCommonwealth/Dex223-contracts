@@ -22,7 +22,7 @@ describe('MarginModule', () => {
     await useRealTimePoolLib(factory)
 
     const TWAP_WINDOW = 1800
-    const oracle = await (await ethers.getContractFactory('contracts/dex-core/Dex223Oracle.sol:Oracle')).deploy(factory.target, TWAP_WINDOW)
+    const oracle = await (await ethers.getContractFactory('MarginTestOracle')).deploy(factory.target, TWAP_WINDOW)
     const mm = await (await ethers.getContractFactory('MarginModule')).deploy(factory.target, router.target, oracle.target)
 
     const base = tokens[0]      // baseAsset (loan currency)
@@ -1537,7 +1537,7 @@ describe('MarginModule', () => {
     it('an order can only name the module\'s price oracle', async () => {
       const c = await loadFixture(fx)
       expect(await c.mm.priceOracle()).to.eq(c.oracle.target)
-      const rogue = await (await ethers.getContractFactory('contracts/dex-core/Dex223Oracle.sol:Oracle')).deploy(c.factory.target, c.TWAP_WINDOW)
+      const rogue = await (await ethers.getContractFactory('MarginTestOracle')).deploy(c.factory.target, c.TWAP_WINDOW)
       await expect(c.mm.createOrder({ ...c.orderParams, oracle: rogue.target })).to.be.revertedWith('MM03')
       await expect(c.mm.createOrder({ ...c.orderParams, oracle: ethers.ZeroAddress })).to.be.revertedWith('MM03')
       await c.mm.createOrder(c.orderParams)
@@ -1547,7 +1547,7 @@ describe('MarginModule', () => {
     it('modifyOrder cannot switch an order to another oracle', async () => {
       const c = await loadFixture(fx)
       await c.mm.createOrder(c.orderParams)
-      const rogue = await (await ethers.getContractFactory('contracts/dex-core/Dex223Oracle.sol:Oracle')).deploy(c.factory.target, c.TWAP_WINDOW)
+      const rogue = await (await ethers.getContractFactory('MarginTestOracle')).deploy(c.factory.target, c.TWAP_WINDOW)
       const modify = (oracle: string) => c.mm.modifyOrder(
         0, c.whitelistId, 777n, BigInt(7 * DAY), 5n, 3, 4, oracle, 1n, c.base.target, BigInt(c.now + 30 * DAY))
       await expect(modify(rogue.target.toString())).to.be.revertedWith('MM03')

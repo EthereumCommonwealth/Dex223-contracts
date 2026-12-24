@@ -23,7 +23,7 @@ describe('MarginModule: ERC-20 / ERC-223 swap accounting and the position counte
     const [wallet, , , liquidator] = await ethers.getSigners()
     await useRealTimePoolLib(factory)
 
-    const oracle = await (await ethers.getContractFactory('contracts/dex-core/Dex223Oracle.sol:Oracle')).deploy(factory.target, TWAP_WINDOW)
+    const oracle = await (await ethers.getContractFactory('MarginTestOracle')).deploy(factory.target, TWAP_WINDOW)
     const mm = await (await ethers.getContractFactory('MarginModule')).deploy(factory.target, router.target, oracle.target)
 
     const base = tokens[0]       // ERC-20 base token

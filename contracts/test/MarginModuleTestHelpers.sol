@@ -8,6 +8,7 @@ pragma abicoder v2;
 // compile with revert strings stripped so that UtilityModuleCfg would fit under EIP-170.
 
 import '../dex-core/Dex223MarginModule.sol';
+import '../dex-core/Dex223Oracle.sol';
 
 /// @dev The token list of a position's order, read through the module's public getters. The module no
 /// longer has a getPositionTokenlistID view: it was cut to keep MarginModule under EIP-170.
