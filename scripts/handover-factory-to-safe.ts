@@ -9,6 +9,8 @@
  *   - VERSION() is 1.4.1;
  *   - getOwners() is exactly OWNERS (order ignored) and getThreshold() is THRESHOLD;
  *   - no module is enabled and no guard is set, so nothing can act for the Safe without THRESHOLD signatures;
+ *   - its address follows from a plain setup with the original owners. The owner and module lists alone do not
+ *     prove enough: code run during setup can enable a module or an owner that those lists leave out;
  * and that the sender owns every contract it is about to move. Afterwards it reads each owner back.
  *
  * Rehearsal on a local anvil fork (no key; the owner is impersonated). Without SAFE, a stand-in Safe is created
@@ -24,6 +26,10 @@
  * FACTORY defaults to the mainnet factory the app uses (v2, 0x8990…C3a5). AUTOLISTINGS (comma-separated, or
  * "none") defaults to that factory's core and free autolistings (0x6305…0E5b, 0xB442…76d9) when FACTORY is the
  * default, and to none otherwise. THRESHOLD defaults to 3.
+ *
+ * OWNERS has to be in the order used to create the Safe. If owners or threshold changed since then, pass the
+ * original ones as CREATED_OWNERS and CREATED_THRESHOLD. SALT_NONCE defaults to 223, as the Protocol Safe app
+ * (Dex223-UI apps/safe) uses.
  */
 import { ethers, network } from "hardhat";
 import { mined } from "./tx-wait";
@@ -57,6 +63,7 @@ const SAFE = [
   "function execTransaction(address,uint256,bytes,uint8,uint256,uint256,uint256,address,address,bytes) payable returns (bool)",
 ];
 const PROXY_FACTORY = [
+  "function proxyCreationCode() view returns (bytes)",
   "function createProxyWithNonce(address,bytes,uint256) returns (address)",
   "event ProxyCreation(address indexed proxy, address singleton)",
 ];
@@ -74,6 +81,24 @@ const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const fail = (msg: string): never => {
   throw new Error(msg);
 };
+const addressList = (value: string | undefined) =>
+  (value || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((a) => ethers.getAddress(a));
+// The only setup this script accepts: owners, threshold, the official handler, and no call of any kind.
+const plainSetup = (owners: string[], threshold: number) =>
+  new ethers.Interface(SAFE).encodeFunctionData("setup", [
+    owners,
+    threshold,
+    ethers.ZeroAddress,
+    "0x",
+    FALLBACK_HANDLER,
+    ethers.ZeroAddress,
+    0,
+    ethers.ZeroAddress,
+  ]);
 
 async function main() {
   const rpc = new ethers.JsonRpcProvider(
@@ -133,11 +158,7 @@ async function main() {
     console.log(`autolisting ${addr} owner ${owner}`);
   }
 
-  let owners = (process.env.OWNERS || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map((a) => ethers.getAddress(a));
+  let owners = addressList(process.env.OWNERS);
   if (!owners.length) {
     if (!rehearsal) fail("set OWNERS to the Safe signers (comma-separated)");
     owners = Array.from(
@@ -149,6 +170,8 @@ async function main() {
     fail("OWNERS has duplicates");
   if (threshold < 2 || threshold > owners.length)
     fail(`THRESHOLD ${threshold} does not fit ${owners.length} owners`);
+
+  const saltNonce = BigInt(process.env.SALT_NONCE || 223);
 
   // Every contract not yet held by the Safe must have one and the same owner: the sender.
   let safeAddr = process.env.SAFE ? ethers.getAddress(process.env.SAFE) : "";
@@ -178,21 +201,14 @@ async function main() {
   // The Safe: given, or (rehearsal only) a stand-in created with OWNERS.
   if (!safeAddr) {
     if (!rehearsal) fail("set SAFE to the protocol Safe address");
-    const iface = new ethers.Interface(SAFE);
-    const init = iface.encodeFunctionData("setup", [
-      owners,
-      threshold,
-      ethers.ZeroAddress,
-      "0x",
-      FALLBACK_HANDLER,
-      ethers.ZeroAddress,
-      0,
-      ethers.ZeroAddress,
-    ]);
     const pf = new ethers.Contract(SAFE_PROXY_FACTORY, PROXY_FACTORY, sender);
     const r = await send(
       "create stand-in Safe (rehearsal)",
-      pf.createProxyWithNonce(SAFE_SINGLETONS[0], init, BigInt(Date.now())),
+      pf.createProxyWithNonce(
+        SAFE_SINGLETONS[1],
+        plainSetup(owners, threshold),
+        saltNonce,
+      ),
     );
     const ev = r.logs
       .map((l: any) => {
@@ -236,8 +252,33 @@ async function main() {
   if (modules.length) fail(`Safe has modules enabled: ${modules.join(",")}`);
   const guard = await rpc.getStorage(safeAddr, GUARD_SLOT);
   if (BigInt(guard) !== 0n) fail(`Safe has a guard set (${guard})`);
+  // CREATE2: the address commits to the setup call, so this address cannot have run any other setup.
+  const createdOwners = addressList(process.env.CREATED_OWNERS);
+  const setup = plainSetup(
+    createdOwners.length ? createdOwners : owners,
+    Number(process.env.CREATED_THRESHOLD || threshold),
+  );
+  const creationCode: string = await new ethers.Contract(
+    SAFE_PROXY_FACTORY,
+    PROXY_FACTORY,
+    rpc,
+  ).proxyCreationCode();
+  const expectedSafe = ethers.getCreate2Address(
+    SAFE_PROXY_FACTORY,
+    ethers.solidityPackedKeccak256(
+      ["bytes32", "uint256"],
+      [ethers.keccak256(setup), saltNonce],
+    ),
+    ethers.keccak256(
+      ethers.concat([creationCode, ethers.zeroPadValue(singleton, 32)]),
+    ),
+  );
+  if (!eq(expectedSafe, safeAddr))
+    fail(
+      `Safe ${safeAddr} was not created by a plain setup with these owners (that gives ${expectedSafe}). Its setup may hide a module or an owner. If the owners changed since, set CREATED_OWNERS and CREATED_THRESHOLD; if the order differs, pass OWNERS in the original order`,
+    );
   console.log(
-    `Safe ${safeAddr}: v${version}, ${got.length} owners, threshold ${th}, singleton ${singleton}, no modules, no guard`,
+    `Safe ${safeAddr}: v${version}, ${got.length} owners, threshold ${th}, singleton ${singleton}, no modules, no guard, plain setup`,
   );
 
   // What moves: the factory (setOwner) and each autolisting (transferOwnership), skipping any the Safe holds.
