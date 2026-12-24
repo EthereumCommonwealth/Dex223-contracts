@@ -94,11 +94,9 @@ contract AnchoredOracle {
 
     /// @notice Largest accepted gap between a pair's outside price and Dex223's own pool TWAP.
     uint16 public maxPoolDeviationBps;
-    /// @notice The last limit set during setup or after the wait. Going back up to it needs no new wait, until a
-    ///         lower limit has stood for CHANGE_DELAY and takes its place.
+    /// @notice The last limit set during setup or after the wait. Going back up to it needs no new wait.
+    ///         lockPoolDeviation brings it down to the current limit.
     uint16 public approvedPoolDeviationBps;
-    /// @notice Since when maxPoolDeviationBps has been below the approved limit. Zero: it is not.
-    uint64 public poolDeviationLoweredAt;
 
     mapping(address => TokenConfig) public tokens;
     mapping(address => Incident) public incidents;
@@ -119,6 +117,7 @@ contract AnchoredOracle {
     event TokenSet(address indexed token, address feed, uint32 feedMaxAge, address second, uint32 secondMaxAge, uint16 maxDeviationBps);
     event TokenRemoved(address indexed token);
     event MaxPoolDeviationSet(uint16 bps);
+    event PoolDeviationLocked(uint16 bps);
     event ChangeQueued(address indexed token, bytes32 indexed id, uint256 readyAt);
     event SetupFinished();
     event ChangeCancelled(bytes32 indexed id);
@@ -162,21 +161,21 @@ contract AnchoredOracle {
     ///         back up to the last approved limit, so a mistake or a short tightening can be undone.
     function setMaxPoolDeviation(uint16 bps) external onlyOwner {
         require(bps > 0 && bps <= MAX_DEVIATION_BPS, "AO: bad deviation");
-        if (poolDeviationLoweredAt != 0 && block.timestamp >= poolDeviationLoweredAt + CHANGE_DELAY) {
-            approvedPoolDeviationBps = maxPoolDeviationBps;
-            poolDeviationLoweredAt = 0;
-        }
         if (!setupFinished) {
             approvedPoolDeviationBps = bps;
         } else if (bps > approvedPoolDeviationBps) {
             if (!_changeReady(address(0), keccak256(abi.encode("maxPoolDeviation", bps)))) return;
             approvedPoolDeviationBps = bps;
         }
-        // Further changes below the approved limit do not restart the clock, or they could keep it alive forever.
-        if (bps >= approvedPoolDeviationBps) poolDeviationLoweredAt = 0;
-        else if (poolDeviationLoweredAt == 0) poolDeviationLoweredAt = uint64(block.timestamp);
         changeCount[address(0)]++;
         _setMaxPoolDeviation(bps);
+    }
+
+    /// @notice Make a lowered limit permanent: going above it then waits. Until this is called, whoever holds the
+    ///         owner key can go back up to the approved limit at once.
+    function lockPoolDeviation() external onlyOwner {
+        approvedPoolDeviationBps = maxPoolDeviationBps;
+        emit PoolDeviationLocked(maxPoolDeviationBps);
     }
 
     /// @notice Support `token` (its ERC-20 address; the ERC-223 version follows through the converter).

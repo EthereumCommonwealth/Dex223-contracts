@@ -364,14 +364,15 @@ describe('AnchoredOracle', () => {
       expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.eq(1500n * 10n ** 6n)
     })
 
-    it('after setup, a lower pool limit replaces the approved one once it has stood for two days', async () => {
-      const { oracle } = await loadFixture(fx)
+    it('after setup, a lowered pool limit can be undone at once until it is locked in', async () => {
+      const { oracle, other } = await loadFixture(fx)
       await oracle.finishSetup()
-      await oracle.setMaxPoolDeviation(200)
-      await time.increase(86_400)
-      // Setting another low limit does not restart the clock.
       await oracle.setMaxPoolDeviation(300)
-      await time.increase(86_400)
+      await time.increase(5 * 86_400)
+      await expect(oracle.setMaxPoolDeviation(500)).to.emit(oracle, 'MaxPoolDeviationSet').withArgs(500)
+      await oracle.setMaxPoolDeviation(300)
+      await expect(oracle.connect(other).lockPoolDeviation()).to.be.revertedWith('AO: not owner')
+      await expect(oracle.lockPoolDeviation()).to.emit(oracle, 'PoolDeviationLocked').withArgs(300)
       await expect(oracle.setMaxPoolDeviation(500)).to.emit(oracle, 'ChangeQueued')
       expect(await oracle.maxPoolDeviationBps()).to.eq(300n)
       await time.increase(2 * 86_400)
