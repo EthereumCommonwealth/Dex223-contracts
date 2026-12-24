@@ -1433,14 +1433,16 @@ contract MarginModule is IOrderParams
     function _validateAsset(uint256 positionId, address asset, uint256 idInWhitelist) internal view {
         Position storage position = positions[positionId];
         Order storage order = orders[position.orderId];
+        // First, so that a listing contract that reverts cannot stop a top-up or a sale into the base asset.
+        if (order.baseAsset == asset || positionInitialCollateral[positionId] == asset) return;
         Tokenlist storage whitelist = tokenlists[order.whitelist];
 
         if (whitelist.isContract == true) {
             // Optimization: contract address stored as first element instead of separate var
             address _contract = whitelist.tokens[0];
-            require(IDex223Autolisting(_contract).isListed(asset) || order.baseAsset == asset || positionInitialCollateral[positionId] == asset);
+            require(IDex223Autolisting(_contract).isListed(asset));
         } else {
-            require(whitelist.tokens[idInWhitelist] == asset || order.baseAsset == asset || positionInitialCollateral[positionId] == asset);
+            require(whitelist.tokens[idInWhitelist] == asset);
         }
     }
 

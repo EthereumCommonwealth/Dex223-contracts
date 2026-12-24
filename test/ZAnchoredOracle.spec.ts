@@ -878,6 +878,11 @@ describe('AnchoredOracle', () => {
         await listing.set(c.collat.target, false)
         await expect(swap(ONE)).to.be.reverted
         await c.mm.marginSwap(0, 1, 0, 0, ONE, c.base.target, FeeAmount.MEDIUM, 0, 0)
+        // Nor can a list that stops answering keep the owner from reducing risk.
+        await listing.setBroken(true)
+        await expect(swap(ONE)).to.be.revertedWith('broken list')
+        await c.mm.marginSwap(0, 1, 0, 0, ONE, c.base.target, FeeAmount.MEDIUM, 0, 0)
+        await c.mm.positionDeposit(0, c.base.target, 0, ONE)
         await expect(c.mm.positionClose(0, false)).to.emit(c.mm, 'PositionClosed')
       })
 
