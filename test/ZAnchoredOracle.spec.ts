@@ -1,6 +1,6 @@
 import { ethers } from 'hardhat'
 import { expect } from 'chai'
-import { loadFixture, time } from '@nomicfoundation/hardhat-network-helpers'
+import { loadFixture, setCode, time } from '@nomicfoundation/hardhat-network-helpers'
 import { completeFixture } from './shared/completeFixture'
 import { useRealTimePoolLib } from './shared/realTimePoolLib'
 import { encodePriceSqrt, expandTo18Decimals, FeeAmount, getMaxTick, getMinTick, TICK_SPACINGS } from './shared/utilities'
@@ -322,7 +322,7 @@ describe('AnchoredOracle', () => {
       expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.eq(1500n * 10n ** 6n)
     })
 
-    it('waits while the second source still works, and not once it is down too', async () => {
+    it('waits while the second source works or has only just failed, and not once both have been down', async () => {
       const { oracle, weth, usdc, ethFeed, ethSecond } = await loadFixture(fx)
       await oracle.finishSetup()
       const next = await deploy('MockUsdFeed', 8, usd8(1400))
@@ -334,8 +334,51 @@ describe('AnchoredOracle', () => {
       expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.eq(1500n * 10n ** 6n)
       await expect(replace()).to.be.revertedWith('AO: change waiting')
       await ethSecond.setBroken(true)
+      await expect(replace()).to.be.revertedWith('AO: change waiting')
+      // A second source that comes back for one poke starts its count over.
+      await pokeFor(oracle, weth, GRACE - 600)
+      await ethSecond.setBroken(false)
+      await ethSecond.set(usd18(1500))
+      await oracle.poke(weth)
+      await ethSecond.setBroken(true)
+      await pokeFor(oracle, weth, GRACE - 600)
+      await expect(replace()).to.be.revertedWith('AO: change waiting')
+      await pokeFor(oracle, weth, 600)
+      await next.set(usd8(1400))
       await expect(replace()).to.emit(oracle, 'TokenSet')
       expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.eq(1400n * 10n ** 6n)
+    })
+
+    it('counts a source that returns malformed data as down, and can replace it', async () => {
+      const { oracle, weth, usdc, ethFeed, ethSecond } = await loadFixture(fx)
+      const next = await deploy('MockUsdFeed', 8, usd8(1500))
+      // STOP: every call succeeds and returns no data.
+      await setCode(ethSecond.target, '0x00')
+      await setCode(ethFeed.target, '0x00')
+      expect(await oracle.status(usdc, weth)).to.eq(Status.FeedDown)
+      await pokeFor(oracle, weth, GRACE)
+      await expect(oracle.getLiquidationAmountOut(usdc, weth, E18)).to.be.revertedWith('AO: no working source')
+      await expect(oracle.setToken(weth, 18, next.target, HOUR, ethers.ZeroAddress, 0, 0)).to.emit(oracle, 'TokenSet')
+      expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.eq(1500n * 10n ** 6n)
+    })
+
+    it('applying one change voids the others queued for that token', async () => {
+      const { oracle, weth, usdc } = await loadFixture(fx)
+      const a = await deploy('MockUsdFeed', 8, usd8(1))
+      const b = await deploy('MockUsdFeed', 8, usd8(1))
+      const set = (f: any) => oracle.setToken(usdc, 6, f.target, 86_400, ethers.ZeroAddress, 0, 0)
+      await set(a)
+      await set(b)
+      await oracle.removeToken(usdc)
+      await oracle.removeToken(weth)
+      await time.increase(2 * 86_400)
+      await a.set(usd8(1))
+      await b.set(usd8(1))
+      await expect(set(b)).to.emit(oracle, 'TokenSet')
+      await expect(set(a)).to.emit(oracle, 'ChangeQueued')
+      await expect(oracle.removeToken(usdc)).to.emit(oracle, 'ChangeQueued')
+      expect((await oracle.tokens(usdc)).feed).to.eq(b.target)
+      await expect(oracle.removeToken(weth)).to.emit(oracle, 'TokenRemoved')
     })
 
     it('never changes decimals without the wait', async () => {
@@ -381,7 +424,7 @@ describe('AnchoredOracle', () => {
       expect(await oracle.getLiquidationAmountOut(usdc, stranger, E18)).to.eq(6n * 10n ** 6n)
     })
 
-    it('after setup, the pool limit waits too', async () => {
+    it('after setup, a higher pool limit waits and a lower one does not', async () => {
       const { oracle } = await loadFixture(fx)
       await expect(oracle.setMaxPoolDeviation(400)).to.emit(oracle, 'MaxPoolDeviationSet')
       await oracle.finishSetup()
@@ -389,6 +432,10 @@ describe('AnchoredOracle', () => {
       await expect(oracle.setMaxPoolDeviation(2000)).to.emit(oracle, 'ChangeQueued')
       expect(await oracle.maxPoolDeviationBps()).to.eq(400n)
       await expect(oracle.setMaxPoolDeviation(2000)).to.be.revertedWith('AO: change waiting')
+      await time.increase(2 * 86_400)
+      await expect(oracle.setMaxPoolDeviation(300)).to.emit(oracle, 'MaxPoolDeviationSet').withArgs(300)
+      // The lower limit voided the higher one that was ready.
+      await expect(oracle.setMaxPoolDeviation(2000)).to.emit(oracle, 'ChangeQueued')
       await time.increase(2 * 86_400)
       await expect(oracle.setMaxPoolDeviation(2000)).to.emit(oracle, 'MaxPoolDeviationSet').withArgs(2000)
     })

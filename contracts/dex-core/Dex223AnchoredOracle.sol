@@ -64,6 +64,7 @@ contract AnchoredOracle {
     struct Incident {
         uint64 since;              // first poke() that saw the token's feed down
         uint64 lastSeen;           // latest one
+        uint64 blindSince;         // first of the latest run of them that saw the second source down (or absent) too
     }
 
     uint256 private constant BPS = 10000;
@@ -94,6 +95,9 @@ contract AnchoredOracle {
     bool public setupFinished;
     /// @notice When each pending change was queued, by change id (see ChangeQueued).
     mapping(bytes32 => uint256) public queuedAt;
+    /// @notice Changes applied so far, by token (zero address: the pool limit). Part of every change id, so
+    ///         applying one change voids the others still queued for the same token.
+    mapping(address => uint256) public changeCount;
 
     address public owner;
     address public pendingOwner;
@@ -140,10 +144,14 @@ contract AnchoredOracle {
         pendingOwner = address(0);
     }
 
-    /// @notice Immediate until finishSetup, then queued and delayed like a token change.
+    /// @notice After finishSetup a higher limit is queued and delayed like a token change. A lower one is
+    ///         immediate: it can only refuse more, and is the quick answer to a pool being pushed.
     function setMaxPoolDeviation(uint16 bps) external onlyOwner {
         require(bps > 0 && bps <= MAX_DEVIATION_BPS, "AO: bad deviation");
-        if (setupFinished && !_changeReady(address(0), keccak256(abi.encode("maxPoolDeviation", bps)))) return;
+        if (setupFinished && bps > maxPoolDeviationBps) {
+            if (!_changeReady(address(0), keccak256(abi.encode("maxPoolDeviation", bps)))) return;
+        }
+        changeCount[address(0)]++;
         _setMaxPoolDeviation(bps);
     }
 
@@ -177,15 +185,10 @@ contract AnchoredOracle {
         }
         _checkDecimals(token, tokenDecimals);
         _checkVersion(token);
-        bytes32 id = keccak256(abi.encode(
+        bool delayed = (setupFinished || known[token]) && !_stuck(token, tokenDecimals);
+        if (delayed && !_changeReady(token, keccak256(abi.encode(
             "set", token, tokenDecimals, feed, feedMaxAge, second, secondMaxAge, maxDeviationBps
-        ));
-        if ((setupFinished || known[token]) && !_stuck(token, tokenDecimals)) {
-            if (!_changeReady(token, id)) return;
-        } else {
-            // Applied without the wait: an entry queued earlier must not approve the same change again later.
-            delete queuedAt[id];
-        }
+        )))) return;
         _store(token, tokenDecimals, feed, feedMaxAge, second, secondMaxAge, maxDeviationBps);
     }
 
@@ -204,6 +207,7 @@ contract AnchoredOracle {
         tokens[token] = TokenConfig(token, feed, feedMaxAge, feedDecimals, tokenDecimals, second, secondMaxAge, maxDeviationBps);
         delete incidents[token];
         known[token] = true;
+        changeCount[token]++;
         (Status status, , ) = _tokenPrices(tokens[token]);
         require(status == Status.Ok, "AO: sources not ready");
         emit TokenSet(token, feed, feedMaxAge, second, secondMaxAge, maxDeviationBps);
@@ -216,6 +220,7 @@ contract AnchoredOracle {
         if (!_changeReady(token, keccak256(abi.encode("remove", token)))) return;
         delete tokens[token];
         delete incidents[token];
+        changeCount[token]++;
         emit TokenRemoved(token);
     }
 
@@ -286,7 +291,10 @@ contract AnchoredOracle {
         }
         if (incident.since == 0 || block.timestamp - incident.lastSeen > INCIDENT_GAP) {
             incident.since = uint64(block.timestamp);
+            incident.blindSince = 0;
         }
+        if (_secondPrice(c) != 0) incident.blindSince = 0;
+        else if (incident.blindSince == 0) incident.blindSince = uint64(block.timestamp);
         incident.lastSeen = uint64(block.timestamp);
         emit IncidentSeen(token20, incident.since);
     }
@@ -336,7 +344,8 @@ contract AnchoredOracle {
     }
 
     /// @dev True when the change was queued long enough ago; otherwise queues it, or reverts while it waits.
-    function _changeReady(address token, bytes32 id) internal returns (bool) {
+    function _changeReady(address token, bytes32 change) internal returns (bool) {
+        bytes32 id = keccak256(abi.encode(change, changeCount[token]));
         uint256 queued = queuedAt[id];
         if (queued == 0 || block.timestamp > queued + CHANGE_DELAY + CHANGE_WINDOW) {
             queuedAt[id] = block.timestamp;
@@ -356,12 +365,15 @@ contract AnchoredOracle {
         require(erc20 == address(0) || !known[erc20], "AO: use the ERC-20 address");
     }
 
-    /// @dev True when nothing can value the positions in `token`: its feed has been down for the grace period,
-    ///      is down now, and no second source answers. Never for a change of decimals, which no outage explains.
+    /// @dev True when nothing can value the positions in `token`: its feed and its second source (if any) are
+    ///      down now, and every poke for the grace period saw both down. While the second source works,
+    ///      liquidations do too, and a new feed waits even if it agrees with that source: a feed that agrees now
+    ///      can report anything a block later. Never for a change of decimals, which no outage explains.
     function _stuck(address token, uint8 tokenDecimals) internal view returns (bool) {
         TokenConfig memory c = tokens[token];
-        if (c.feed == address(0) || c.tokenDecimals != tokenDecimals || !_graceOver(token)) return false;
-        return _feedPrice(c) == 0 && (c.second == address(0) || _secondPrice(c) == 0);
+        if (c.feed == address(0) || c.tokenDecimals != tokenDecimals) return false;
+        Incident memory i = incidents[token];
+        return _heldFor(i.blindSince, i.lastSeen) && _feedPrice(c) == 0 && _secondPrice(c) == 0;
     }
 
     /// @dev A token that reports its decimals must report these. Liquidation values have no other check on them.
@@ -370,24 +382,26 @@ contract AnchoredOracle {
         if (ok && data.length == 32) require(abi.decode(data, (uint256)) == tokenDecimals, "AO: bad decimals");
     }
 
+    /// @dev Both prices are read with a plain call: in this Solidity version try/catch still reverts when the
+    ///      source has no code or returns too little data, and a source that does that is simply down.
     function _feedPrice(TokenConfig memory c) internal view returns (uint256) {
-        try IAggregatorV3(c.feed).latestRoundData() returns (uint80, int256 answer, uint256, uint256 updatedAt, uint80) {
-            if (answer <= 0 || !_fresh(updatedAt, c.feedMaxAge)) return 0;
-            // Bounded before scaling, so the multiplication cannot overflow.
-            if (uint256(answer) > MAX_PRICE_E18) return 0;
-            uint256 price = FullMath.mulDiv(uint256(answer), 1e18, 10 ** uint256(c.feedDecimals));
-            return price > MAX_PRICE_E18 ? 0 : price;
-        } catch {
-            return 0;
-        }
+        (bool ok, bytes memory data) = c.feed.staticcall(abi.encodeWithSelector(IAggregatorV3.latestRoundData.selector));
+        if (!ok || data.length < 160) return 0;
+        (, int256 answer, , uint256 updatedAt, ) = abi.decode(data, (uint256, int256, uint256, uint256, uint256));
+        if (answer <= 0 || !_fresh(updatedAt, c.feedMaxAge)) return 0;
+        // Bounded before scaling, so the multiplication cannot overflow.
+        if (uint256(answer) > MAX_PRICE_E18) return 0;
+        uint256 price = FullMath.mulDiv(uint256(answer), 1e18, 10 ** uint256(c.feedDecimals));
+        return price > MAX_PRICE_E18 ? 0 : price;
     }
 
+    /// @dev Zero as well when no second source is configured.
     function _secondPrice(TokenConfig memory c) internal view returns (uint256) {
-        try IUsdPriceSource(c.second).priceUsd(c.token) returns (uint256 price, uint256 updatedAt) {
-            return price > MAX_PRICE_E18 || !_fresh(updatedAt, c.secondMaxAge) ? 0 : price;
-        } catch {
-            return 0;
-        }
+        if (c.second == address(0)) return 0;
+        (bool ok, bytes memory data) = c.second.staticcall(abi.encodeWithSelector(IUsdPriceSource.priceUsd.selector, c.token));
+        if (!ok || data.length < 64) return 0;
+        (uint256 price, uint256 updatedAt) = abi.decode(data, (uint256, uint256));
+        return price > MAX_PRICE_E18 || !_fresh(updatedAt, c.secondMaxAge) ? 0 : price;
     }
 
     function _fresh(uint256 updatedAt, uint256 maxAge) internal view returns (bool) {
@@ -412,7 +426,11 @@ contract AnchoredOracle {
 
     function _graceOver(address token20) internal view returns (bool) {
         Incident memory i = incidents[token20];
-        return i.since != 0 && block.timestamp - i.lastSeen <= INCIDENT_GAP && block.timestamp - i.since >= liquidationGrace;
+        return _heldFor(i.since, i.lastSeen);
+    }
+
+    function _heldFor(uint256 since, uint256 lastSeen) internal view returns (bool) {
+        return since != 0 && block.timestamp - lastSeen <= INCIDENT_GAP && block.timestamp - since >= liquidationGrace;
     }
 
     function _pair(address buy, address sell) internal view returns (address buy20, address sell20) {
