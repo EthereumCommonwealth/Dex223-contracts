@@ -125,7 +125,10 @@ async function main() {
     check('marginModule.factory == factory', eq(await mm.factory(), st.factory))
     check('marginModule.router == router', eq(await mm.router(), st.router))
     check('marginModule.priceOracle == marginOracle', eq(await mm.priceOracle(), st.marginOracle))
-    check('marginOracle.factory == factory', eq(await at('marginOracle', ['function factory() view returns (address)']).factory(), st.factory))
+    // Since #228 the module's oracle is AnchoredOracle, which reads the pools through a separate pool oracle.
+    if (st.poolOracle) check('marginOracle.poolOracle == poolOracle', eq(await at('marginOracle', ['function poolOracle() view returns (address)']).poolOracle(), st.poolOracle))
+    const pools = st.poolOracle ? 'poolOracle' : 'marginOracle'
+    check(`${pools}.factory == factory`, eq(await at(pools, ['function factory() view returns (address)']).factory(), st.factory))
   }
   console.log(bad === 0 ? '\nALL MATCH' : `\n${bad} MISMATCH(ES)`)
   if (bad) process.exitCode = 1

@@ -9,7 +9,6 @@ import '../interfaces/IERC20Minimal.sol';
 import '../interfaces/ISwapRouter.sol';
 import '../libraries/TickMath.sol';
 import '../tokens/interfaces/IERC223.sol';
-import './Dex223Oracle.sol';
 
 // TODO: Add new function that displays Pools for existing assets in a position
 
@@ -30,6 +29,17 @@ interface IOrderParams
         address oracle;
         address[] collateral;
     }
+}
+
+/// The price oracle, see Dex223AnchoredOracle.sol.
+interface IMarginOracle
+{
+    /// Strict: reverts unless every source agrees. For what adds risk.
+    function getAmountOut(address buy, address sell, uint256 amountToSell) external view returns (uint256);
+    /// Keeps answering while the Dex223 pool or the second source is off. For liquidating and closing.
+    function getLiquidationAmountOut(address buy, address sell, uint256 amountToSell) external view returns (uint256);
+    function findPoolWithHighestLiquidity(address tokenA, address tokenB) external view returns (address poolAddress, uint128 liquidity, uint24 fee);
+    function liquidationGrace() external view returns (uint256);
 }
 
 interface IDex223Pool
@@ -63,16 +73,19 @@ contract MarginModule is IOrderParams
     // (see _swapToBaseAsset) must return at least this share of the order oracle's quote. Without a
     // floor those swaps ran with amountOutMinimum = 0 and no price limit, so anyone watching the
     // mempool could sandwich a liquidation and the lender absorbed the difference.
-    // 10000 = 100%. Liquidation has no way around it: marginSwap() is owner-only. If the market has
-    // moved further than this from the TWAP, the liquidator waits for the TWAP to catch up
-    // (re-freezing if the freeze lapses); a position holding only the base asset liquidates without
-    // any swap.
+    // 10000 = 100%. Liquidation has no way around it: marginSwap() is owner-only. If the Dex223 pool
+    // is further than this below the oracle, or too thin, the liquidator buys the holdings itself with
+    // liquidateBuy(); a position holding only the base asset liquidates without any swap.
     uint256 constant private FORCED_SWAP_MIN_OUT_BPS = 9500;
+    // What a liquidator pays, as a share of the oracle's price, when it buys holdings itself (liquidateBuy).
+    // The outside price does not follow the Dex223 pool down, so a pool held more than the floor above
+    // below the market would otherwise stop every forced sale.
+    uint256 constant private LIQUIDATION_BUY_BPS = 9700;
     // A position is liquidatable once its holdings, valued through the order oracle, are worth less
     // than the debt plus this share of it (10000 = 100%). Liquidation used to start only when the
     // holdings no longer covered the debt at all, so every cost of the forced sale came out of the
     // lender: the FORCED_SWAP_MIN_OUT_BPS slippage, pool fees, the block between the freeze and the
-    // sale, and any gap between the TWAP and the price actually obtained. With the buffer the sale
+    // sale, and any gap between the oracle and the price actually obtained. With the buffer the sale
     // starts while the position still holds that much more than it owes. takeLoan() rejects a loan
     // that would open inside the buffer, so an order's leverage is capped in practice at
     // 1 + 10000 / MAINTENANCE_MARGIN_BPS (11x at 10%); marginSwap() keeps the same rule, so an owner
@@ -113,6 +126,10 @@ contract MarginModule is IOrderParams
     // When liquidate() first saw the position worth less than its debt; 0 while it is not.
     mapping (uint256 => uint256)  public positionUnderwaterSince;
 
+    // Fingerprint of an order's terms. takeLoan() takes the one the borrower saw and refuses any other, so
+    // the lender cannot change the terms just before a loan is taken.
+    mapping (uint256 => bytes32)  public orderTerms;
+
     uint256 public orderIndex;
     uint256 public positionIndex;
 
@@ -120,14 +137,13 @@ contract MarginModule is IOrderParams
     // point - `_receiveAsset` pulls a caller-chosen token, `_sendAsset` on an ERC-223 asset invokes the
     // recipient's `tokenReceived`, and `_sendEth` uses call{value:} with all gas.
     //
-    // NOTE: the internal swap bodies (`_marginSwapInternal` / `_marginSwap223Internal`) are not
-    // guarded: `_liquidate` and `positionClose` reach them via `_swapToBaseAsset` while already holding
-    // the guard. The public `marginSwap` / `marginSwap223` are guarded and restricted to the position
-    // owner.
+    // NOTE: the internal swap body (`_swap`) is not guarded: `_liquidate` and `positionClose` reach it
+    // via `_swapToBaseAsset` while already holding the guard. The public `marginSwap` is guarded and
+    // restricted to the position owner, and `marginSwap223` goes through it.
     bool private _entered;
 
     function _nonReentrantBefore() private {
-        require(!_entered, "MM01");
+        _check(!_entered, 1);
         _entered = true;
     }
 
@@ -326,8 +342,31 @@ contract MarginModule is IOrderParams
 
     modifier onlyOrderOwner(uint256 _orderId)
     {
-        require(orders[_orderId].owner == msg.sender);
+        _requireOrderOwner(_orderId);
         _;
+    }
+
+    /// @dev require(ok, "MMnn") with the text built in one place: a copy at every check costs about 50 bytes.
+    function _check(bool ok, uint256 code) private pure {
+        if (!ok) revert(string(abi.encodePacked("MM", bytes1(uint8(48 + code / 10)), bytes1(uint8(48 + code % 10)))));
+    }
+
+    function _requireOrderOwner(uint256 _orderId) private view {
+        require(orders[_orderId].owner == msg.sender);
+    }
+
+    /// @dev Every change of what a borrower agrees to goes through here: only without open positions, and it gives
+    /// the order a new fingerprint. Chained over the caller and the full call data, so the same fingerprint
+    /// always means the same terms.
+    function _changeTerms(uint256 _orderId) private {
+        _check(order_status[_orderId].positions == 0, 4);
+        orderTerms[_orderId] = keccak256(abi.encode(orderTerms[_orderId], msg.sender, msg.data));
+    }
+
+    /// @dev The reward is paid out when a position closes, so a token the lender controls could refuse the
+    /// transfer and keep the borrower from ever closing. ETH or the base asset only.
+    function _requireRewardAsset(address reward, address base) private pure {
+        _check(reward == address(0) || reward == base, 40);
     }
 
     /// @notice Runs several calls on this module in one transaction.
@@ -349,14 +388,17 @@ contract MarginModule is IOrderParams
     constructor(address _factory, address _router, address _priceOracle) {
         uint256 oracleCodeSize;
         assembly { oracleCodeSize := extcodesize(_priceOracle) }
-        require(oracleCodeSize > 0, "MM02");
+        _check(oracleCodeSize > 0, 2);
         factory = IDex223Factory(_factory);
         router = ISwapRouter(_router);
+        // Refuses an oracle without a liquidation price, such as Dex223Oracle on its own: loans would open and
+        // then could never be liquidated or closed.
+        _check(IMarginOracle(_priceOracle).liquidationGrace() > 0, 2);
         priceOracle = _priceOracle;
     }
 
     function _requirePriceOracle(address _oracle) private view {
-        require(_oracle == priceOracle, "MM03");
+        _check(_oracle == priceOracle, 3);
     }
 
     // NOTE: deliberately no `receive()`. Every ETH inflow already arrives through a payable entry
@@ -412,6 +454,8 @@ contract MarginModule is IOrderParams
         require(params.leverage > 1);
         require(params.deadline > block.timestamp);
         _requirePriceOracle(params.oracle);
+        _requireRewardAsset(params.liquidationRewardAsset, params.asset);
+        _changeTerms(orderIndex);
 
         OrderExpiration memory expirationData = OrderExpiration(
             params.liquidationRewardAmount,
@@ -447,11 +491,10 @@ contract MarginModule is IOrderParams
     }
     
     function orderSetCollaterals(uint256 _orderId, address[] calldata collateral) public onlyOrderOwner(_orderId) {
-        Order storage order = orders[_orderId];
-        require(order_status[_orderId].positions == 0, "MM04");
-        require(collateral.length > 0, "MM05");
+        _changeTerms(_orderId);
+        _check(collateral.length > 0, 5);
 
-        order.collateralAssets = collateral;
+        orders[_orderId].collateralAssets = collateral;
         emit OrderCollateralsSet(_orderId, collateral);
     }
 
@@ -462,10 +505,11 @@ contract MarginModule is IOrderParams
         public onlyOrderOwner(_orderId)
     {
         if (_maintenanceMarginBps != orderMaintenanceMarginBps[_orderId]) {
-            require(order_status[_orderId].positions == 0, "MM36");
+            _check(order_status[_orderId].positions == 0, 36);
+            _changeTerms(_orderId);
             // 0 (the default) or 10-50 percent: subtracting the floor wraps 1-999 above the range.
-            require(_maintenanceMarginBps == 0
-                || _maintenanceMarginBps - MAINTENANCE_MARGIN_BPS <= MAX_MAINTENANCE_MARGIN_BPS - MAINTENANCE_MARGIN_BPS, "MM37");
+            _check(_maintenanceMarginBps == 0
+                || _maintenanceMarginBps - MAINTENANCE_MARGIN_BPS <= MAX_MAINTENANCE_MARGIN_BPS - MAINTENANCE_MARGIN_BPS, 37);
             orderMaintenanceMarginBps[_orderId] = _maintenanceMarginBps;
         }
         orderLiquidationKeeper[_orderId] = _keeper;
@@ -492,8 +536,9 @@ contract MarginModule is IOrderParams
             onlyOrderOwner(_orderId)
     {
         Order storage order = orders[_orderId];
-        require(order_status[_orderId].positions == 0, "MM04");
+        _changeTerms(_orderId);
         _requirePriceOracle(_oracle);
+        _requireRewardAsset(_liquidationRewardAsset, order.baseAsset);
 
         order.whitelist     = _whitelist;
         order.interestRate  = _interestRate;
@@ -565,11 +610,11 @@ contract MarginModule is IOrderParams
 
     /// @dev One copy of each check instead of one per entry point; modifiers inline their body.
     function _requireOrderOpen(uint256 id) internal view {
-        require(isOrderOpen(id), "MM06");
+        _check(isOrderOpen(id), 6);
     }
 
     function _requirePositionOwner(uint256 id) internal view {
-        require(positions[id].owner == msg.sender, "MM07");
+        _check(positions[id].owner == msg.sender, 7);
     }
 
     // @audit-fix V7: nonReentrant guard, and a balance check that carries a reason.
@@ -581,7 +626,7 @@ contract MarginModule is IOrderParams
     // lender out of their own uncommitted funds for as long as any position stays open, and it
     // breaks the existing guard-release test, which withdraws while two positions are live.
     function orderWithdraw(uint256 _orderId, uint256 amount) public nonReentrant onlyOrderOwner(_orderId) {
-        require(orders[_orderId].balance >= amount, "MM08");
+        _check(orders[_orderId].balance >= amount, 8);
 
         orders[_orderId].balance -= amount;
         _transferOut(orders[_orderId].baseAsset, amount, msg.sender);
@@ -592,21 +637,27 @@ contract MarginModule is IOrderParams
     // TODO: Anyone can deposit funds to a position, not only the owner of the position.
     function positionDeposit(uint256 positionId, address asset, uint256 idInWhitelist,  uint256 amount) public nonReentrant {
         _requirePositionOwner(positionId);
-        require(amount > 0, "MM09");
+        _check(amount > 0, 9);
 
         _validateAsset(positionId, asset, idInWhitelist);
         _receiveAsset(asset, amount);
 
         addAsset(positionId, asset, amount);
         // Every holding is valued through the oracle (_positionValue), so an asset it cannot price
-        // would make the position impossible to value, close or liquidate. Valuing the position
-        // after a non-base deposit refuses such an asset with the oracle's own revert (bounty #95,
-        // from PR #190 by cyczzhao-lab); a base-asset top-up needs no price. The same valuation
-        // ends an underwater spell once a top-up brings the value back above the debt, so a later
-        // dip starts a fresh LENDER_WINDOW (unfreeze() cannot clear it inside the buffer).
-        if (positionUnderwaterSince[positionId] != 0 || asset != positions[positionId].assets[0]) {
-            (uint256 debt, uint256 value) = _positionValue(positionId);
-            if (value >= debt) positionUnderwaterSince[positionId] = 0;
+        // would make the position impossible to value, close or liquidate. A non-base deposit therefore
+        // needs the strict price, which also needs a usable pool to sell it in; a base-asset top-up needs
+        // no price (bounty #95, from PR #190 by cyczzhao-lab). A top-up that brings the value back above
+        // the debt ends an underwater spell, so a later dip starts a fresh LENDER_WINDOW (unfreeze()
+        // cannot clear it inside the buffer).
+        Position storage position = positions[positionId];
+        if (asset != position.assets[0]) _quote(true, position.assets[0], asset, amount);
+        if (positionUnderwaterSince[positionId] != 0) {
+            bool covered = _baseCoversDebt(position);
+            if (!covered) {
+                (uint256 debt, uint256 value) = _positionValue(positionId, false);
+                covered = value >= debt;
+            }
+            if (covered) positionUnderwaterSince[positionId] = 0;
         }
         emit PositionDeposit(positionId, asset, amount);
     }
@@ -678,29 +729,33 @@ contract MarginModule is IOrderParams
     }
 
     // @audit-fix V1: nonReentrant guard on loan creation
-    function takeLoan(uint256 _orderId, uint256 _amount, uint256 _collateralIdx, uint256 _collateralAmount) public payable nonReentrant
+    /// @param _terms orderTerms(_orderId), read in the same block as the terms shown to the borrower
+    function takeLoan(uint256 _orderId, uint256 _amount, uint256 _collateralIdx, uint256 _collateralAmount, bytes32 _terms) public payable nonReentrant
     {
+        _check(_terms == orderTerms[_orderId], 39);
         // Make sure that both collateralToken and LiquidationRewardToken are approved
         // in sufficient quantity.
         _requireOrderOpen(_orderId);
 
         Order storage order = orders[_orderId];
-        require(tokenlists[order.whitelist].tokens.length != 0, "MM10");
+        _check(tokenlists[order.whitelist].tokens.length != 0, 10);
 
-        require(_collateralIdx < order.collateralAssets.length, "MM11");
+        _check(_collateralIdx < order.collateralAssets.length, 11);
         //address _collateralAsset = order.collateralAssets[_collateralIdx];  // Commented out to avoid "stack too deep" error.
                                                                               // Have to read order.collateralAssets[..] every time to bypass EVM limitations.
 
-        require(order.minLoan <= _amount, "MM12");
-        require(order.balance >= _amount, "MM13");
+        _check(order.minLoan <= _amount, 12);
+        _check(order.balance >= _amount, 13);
 
         // leverage validation:
         // (collateral + loaned_asset) / collateral <= order.leverage
         // Checked as a multiplication so nothing is truncated: the old integer division rounded
         // the ratio down, so a 3x order accepted (collateral + loan) up to just under 4x collateral.
-        uint256 collateralEquivalentInBaseAsset = _getEquivalentInBaseAsset(order.collateralAssets[_collateralIdx], _collateralAmount, order.baseAsset, _orderId);
-        require(collateralEquivalentInBaseAsset > 0, "MM14");
-        require(collateralEquivalentInBaseAsset + _amount <= uint256(order.leverage) * collateralEquivalentInBaseAsset, "MM15");
+        uint256 collateralEquivalentInBaseAsset = order.collateralAssets[_collateralIdx] == order.baseAsset
+            ? _collateralAmount
+            : _quote(true, order.baseAsset, order.collateralAssets[_collateralIdx], _collateralAmount);
+        _check(collateralEquivalentInBaseAsset > 0, 14);
+        _check(collateralEquivalentInBaseAsset + _amount <= uint256(order.leverage) * collateralEquivalentInBaseAsset, 15);
 
         address[] memory _assets;
         uint256[] memory _balances;
@@ -748,6 +803,8 @@ contract MarginModule is IOrderParams
         positionInitialCollateral[_positionId] = order.collateralAssets[_collateralIdx];
         positions[_positionId] = _newPosition;
 
+        // Counted before any token call: an open position is what keeps the order's terms fixed (MM04).
+        order_status[_orderId].positions++;
         order.balance -= _amount;
         addAsset(_positionId, order.baseAsset, _amount);
         addAsset(_positionId, order.collateralAssets[_collateralIdx], _collateralAmount);
@@ -760,7 +817,7 @@ contract MarginModule is IOrderParams
             // Deposit collateral
             // In case the collateral asset is Ether
             if (order.collateralAssets[_collateralIdx] == address(0)) {
-                require(receivedEth >= _collateralAmount, "MM16");
+                _check(receivedEth >= _collateralAmount, 16);
                 receivedEth -= _collateralAmount;
             // or ERC-20
             } else {
@@ -771,7 +828,7 @@ contract MarginModule is IOrderParams
             // In case the reward asset is Ether
             (uint256 rewardAmount, address rewardAsset, ) = getOrderExpirationData(_orderId);
             if (rewardAsset == address(0)) {
-                require(receivedEth >= rewardAmount, "MM17");
+                _check(receivedEth >= rewardAmount, 17);
                 receivedEth -= rewardAmount;
             // or ERC-20
             } else {
@@ -780,19 +837,14 @@ contract MarginModule is IOrderParams
 
             // Whatever was not consumed as collateral or reward would otherwise stay in the
             // contract with no one able to claim it.
-            require(receivedEth == 0, "MM18");
+            _check(receivedEth == 0, 18);
         }
 
         // Make sure position is not subject to liquidation right after it was created.
         // Revert otherwise.
         // This automatically checks if all the collateral that was paid satisfies the criteria set by the lender.
 
-        require(!subjectToLiquidation(_positionId), "MM19");
-
-        // Increment the amount of active positions associated with the parent order,
-        // we are tracking the active positions to make sure that the Order owner
-        // will not modify an Order that has any active positins.
-        order_status[_orderId].positions++;
+        _check(!subjectToLiquidation(_positionId), 19);
 
         emit PositionOpened(_positionId, msg.sender, _amount, order.baseAsset, order.collateralAssets[_collateralIdx], _collateralAmount);
         emit InitialLeverage(_positionId, ((collateralEquivalentInBaseAsset + _amount) * 100 / collateralEquivalentInBaseAsset));
@@ -804,15 +856,14 @@ contract MarginModule is IOrderParams
     }
 
     // @audit-fix V1: nonReentrant guard on margin swaps
-    // @audit-fix V5: Refactored to use internal _marginSwapInternal so that
+    // @audit-fix V5: Refactored to use an internal function so that
     //   _swapToBaseAsset (called from liquidate/positionClose) doesn't hit
     //   the nonReentrant guard or the msg.sender ownership check.
     function marginSwap(
         uint256 _positionId,
         uint256 _assetId1,
-        uint256 _whitelistId1, // Internal ID in the whitelisted array. If set to 0
-                               // then the asset must be found in an auto-listing contract.
-        uint256 _whitelistId2,
+        uint256 _whitelistId1, // Index of the asset sold in the token list; ignored for an auto-listing contract.
+        uint256 _whitelistId2, // Index of _asset2 in the token list; ignored for an auto-listing contract.
         uint256 _amount,
         address _asset2,
         uint24 _feeTier,
@@ -824,75 +875,99 @@ contract MarginModule is IOrderParams
         // amountOutMinimum: that let them sell the position's assets into a pool they had skewed and
         // keep the difference. Liquidation now always sells through _swapToBaseAsset and its floor.
         _requirePositionOwner(_positionId);
-        _marginSwapInternal(_positionId, _assetId1, _whitelistId1, _whitelistId2, _amount, _asset2, _feeTier, _minAmountOut, _priceLimitX96);
-        _requireSolventAfterSwap(_positionId);
+        address _asset1 = positions[_positionId].assets[_assetId1];
+        _validateSold(_positionId, _asset1, _whitelistId1);
+        _validateAsset(_positionId, _asset2, _whitelistId2);
+        (uint256 amountIn, uint256 amountOut) = _swap(_positionId, _asset1, _amount, _asset2, _feeTier, _minAmountOut, _priceLimitX96);
+        _requireSolventAfterSwap(_positionId, !_isFairSale(_positionId, _asset1, _asset2, amountIn, amountOut));
     }
 
     /// @dev An owner's swap must not leave the position liquidatable. Otherwise the owner could sell
     /// the borrowed funds into a pool they control at any price and walk away with the loan, leaving
-    /// the lender with only the collateral.
-    function _requireSolventAfterSwap(uint256 _positionId) internal {
-        require(!subjectToLiquidation(_positionId), "MM20");
+    /// the lender with only the collateral. What the position still holds is valued at the strict price,
+    /// as for a new loan: at the liquidation price, a token whose feed is wrong could stand in for the
+    /// loan. A swap that leaves only the base asset needs no price, and a fair sale (_isFairSale) moves at
+    /// most 3% of what it sells out, so the liquidation price is enough for what is left.
+    function _requireSolventAfterSwap(uint256 _positionId, bool strict) private {
+        (uint256 debt, uint256 value) = _positionValue(_positionId, strict);
+        _check(value >= _liquidationThreshold(positions[_positionId].orderId, debt), 20);
         positionUnderwaterSince[_positionId] = 0;
     }
 
-    function _marginSwapInternal(
+    /// @dev A sale into the base asset for at least LIQUIDATION_BUY_BPS of the liquidation price. It lets an
+    /// owner reduce risk one holding at a time while the strict price of another holding is unavailable.
+    function _isFairSale(uint256 positionId, address asset, address buy, uint256 amountIn, uint256 amountOut) private view returns (bool) {
+        if (buy != positions[positionId].assets[0]) return false;
+        try IMarginOracle(priceOracle).getLiquidationAmountOut(buy, asset, amountIn) returns (uint256 fair) {
+            return amountOut >= fair * LIQUIDATION_BUY_BPS / 10000;
+        } catch {
+            return false;
+        }
+    }
+
+    /// @dev Swap up to `_amount` of the position's `_asset1` (either version of the token) for `_asset2`.
+    /// We only allow direct swaps for security reasons currently. reduceAsset refuses to take more than
+    /// the position has.
+    function _swap(
         uint256 _positionId,
-        uint256 _assetId1,
-        uint256 _whitelistId1,
-        uint256 _whitelistId2,
+        address _asset1,
         uint256 _amount,
         address _asset2,
         uint24 _feeTier,
         uint256 _minAmountOut,
         uint160 _priceLimitX96
-    ) internal {
-
-        address _asset1 = positions[_positionId].assets[_assetId1];
-
-        _validateAsset(_positionId, _asset1, _whitelistId1);
-        _validateAsset(_positionId, _asset2, _whitelistId2);
-
-        // check if position has enough Asset1
-        require(positions[_positionId].balances[_assetId1] >= _amount);
-
-        // Perform the swap operation.
-        // We only allow direct swaps for security reasons currently.
+    ) internal returns (uint256 amountInUsed, uint256 amountOut) {
+        address pool = factory.getPool(_asset1, _asset2, _feeTier);
+        require(pool != address(0));
 
         uint256 balInBefore = IERC20Minimal(_asset1).balanceOf(address(this));
-        uint256 amountOut;
-        {
-            address pool = factory.getPool(_asset1, _asset2, _feeTier);
-            require(pool != address(0));
-            require(!_isErc223SideOf(pool, _asset1));
-            (, address tokenOut20) = _poolErc20Pair(pool, _asset1);
-
-            _tokenCall(_asset1, abi.encodeWithSelector(IERC20Minimal.approve.selector, address(router), _amount));
-            amountOut = ISwapRouter(router).exactInputSingle(ISwapRouter.ExactInputSingleParams({
-                tokenIn: _asset1,
-                tokenOut: tokenOut20,
-                fee: _feeTier,
-                recipient: address(this),
-                deadline: block.timestamp,
-                amountIn: _amount,
-                amountOutMinimum: _minAmountOut,
-                sqrtPriceLimitX96: _priceLimitX96,
-                prefer223Out: _isErc223SideOf(pool, _asset2)
-            }));
+        if (_isErc223SideOf(pool, _asset1)) {
+            // The pool is called directly on this path, and it takes no price limit from here.
+            require(_priceLimitX96 == 0);
+            amountOut = _execute223Swap(pool, _asset1, _asset2, _feeTier, _amount);
+        } else {
+            amountOut = _execute20Swap(pool, _asset1, _asset2, _feeTier, _amount, _minAmountOut, _priceLimitX96);
         }
         require(amountOut > 0);
-        uint256 amountInUsed = balInBefore - IERC20Minimal(_asset1).balanceOf(address(this));
-        // A partial fill (owner's price limit) leaves the rest of the allowance standing, and a token
-        // like USDT then refuses the next approve, which would block every later sale of it.
-        if (amountInUsed < _amount) {
-            _tokenCall(_asset1, abi.encodeWithSelector(IERC20Minimal.approve.selector, address(router), 0));
-        }
-
+        _check(amountOut >= _minAmountOut, 21);
+        amountInUsed = balInBefore - IERC20Minimal(_asset1).balanceOf(address(this));
         // add new (received) asset to Position
         addAsset(_positionId, _asset2, amountOut);
         reduceAsset(_positionId, _asset1, amountInUsed);
 
         emit MarginSwap(_positionId, _asset1, _asset2, amountInUsed, amountOut);
+    }
+
+    /// @dev ERC-20 leg of _swap, through the router.
+    function _execute20Swap(
+        address pool,
+        address _asset1,
+        address _asset2,
+        uint24 _feeTier,
+        uint256 _amount,
+        uint256 _minAmountOut,
+        uint160 _priceLimitX96
+    ) private returns (uint256 amountOut) {
+        (, address tokenOut20) = _poolErc20Pair(pool, _asset1);
+        _approveRouter(_asset1, _amount);
+        amountOut = ISwapRouter(router).exactInputSingle(ISwapRouter.ExactInputSingleParams({
+            tokenIn: _asset1,
+            tokenOut: tokenOut20,
+            fee: _feeTier,
+            recipient: address(this),
+            deadline: block.timestamp,
+            amountIn: _amount,
+            amountOutMinimum: _minAmountOut,
+            sqrtPriceLimitX96: _priceLimitX96,
+            prefer223Out: _isErc223SideOf(pool, _asset2)
+        }));
+        // A partial fill (a price limit, or a pool out of liquidity) leaves the rest of the allowance standing,
+        // and a token like USDT then refuses the next approve, which would block every later sale of it.
+        if (IERC20Minimal(_asset1).allowance(address(this), address(router)) != 0) _approveRouter(_asset1, 0);
+    }
+
+    function _approveRouter(address asset, uint256 amount) private {
+        _tokenCall(asset, abi.encodeWithSelector(IERC20Minimal.approve.selector, address(router), amount));
     }
 
     function _poolErc20Pair(address pool, address asset1) private view returns (address a1_20, address a2_20) {
@@ -901,61 +976,20 @@ contract MarginModule is IOrderParams
         return (asset1 == t0_20 || asset1 == t0_223) ? (t0_20, t1_20) : (t1_20, t0_20);
     }
 
-    // @audit-fix V1, V5: nonReentrant on public + refactored to internal _marginSwap223Internal
+    /// @notice marginSwap for an ERC-223 holding, without a price limit. Kept for its callers: marginSwap takes
+    /// either version of a token.
     function marginSwap223(uint256 _positionId,
-        uint256 _assetId1,
-        uint256 _whitelistId1, // Internal ID in the whitelisted array. If set to 0
-        // then the asset must be found in an auto-listing contract.
-        uint256 _whitelistId2,
-        uint256 _amount,
-        address _asset2,
-        uint24 _feeTier,
-        uint256 _minAmountOut) public nonReentrant {
-        // Only allow the owner of the position to perform trading operations with it.
-        _requirePositionOwner(_positionId);
-
-        // The owner's minimum, as in marginSwap. Without it the only check was solvency after the
-        // swap, which a sandwich could satisfy while taking the position's margin above it.
-        _marginSwap223Internal(_positionId, _assetId1, _whitelistId1, _whitelistId2, _amount, _asset2, _feeTier, _minAmountOut);
-        _requireSolventAfterSwap(_positionId);
-    }
-
-    function _marginSwap223Internal(uint256 _positionId,
         uint256 _assetId1,
         uint256 _whitelistId1,
         uint256 _whitelistId2,
         uint256 _amount,
         address _asset2,
         uint24 _feeTier,
-        uint256 _minAmountOut) internal {
-        address _asset1 = positions[_positionId].assets[_assetId1];
-
-        _validateAsset(_positionId, _asset1, _whitelistId1);
-        _validateAsset(_positionId, _asset2, _whitelistId2);
-
-        // check if position has enough Asset1
-        require(positions[_positionId].balances[_assetId1] >= _amount);
-
-        // Perform the swap operation.
-        // We only allow direct swaps for security reasons currently.
-
-        address pool = factory.getPool(_asset1, _asset2, _feeTier);
-        require(pool != address(0));
-        require(_isErc223SideOf(pool, _asset1));
-
-        uint256 balInBefore = IERC20Minimal(_asset1).balanceOf(address(this));
-        uint256 amountOut = _execute223Swap(pool, _asset1, _asset2, _feeTier, _amount);
-        require(amountOut > 0);
-        require(amountOut >= _minAmountOut, "MM21");
-        uint256 amountInUsed = balInBefore - IERC20Minimal(_asset1).balanceOf(address(this));
-
-        // add new (received) asset to Position
-        addAsset(_positionId, _asset2, amountOut);
-        reduceAsset(_positionId, _asset1, amountInUsed);
-        emit MarginSwap(_positionId, _asset1, _asset2, amountInUsed, amountOut);
+        uint256 _minAmountOut) public {
+        marginSwap(_positionId, _assetId1, _whitelistId1, _whitelistId2, _amount, _asset2, _feeTier, _minAmountOut, 0);
     }
 
-    /// @dev ERC-223 leg of a margin swap, split out of _marginSwap223Internal to keep that
+    /// @dev ERC-223 leg of a margin swap, split out of _swap to keep that
     /// function within the EVM stack limit. Resolves the pool's ERC-20 addresses for both sides
     /// and swaps `_amount` of `_asset1` (ERC-223) through `pool`.
     function _execute223Swap(address pool, address _asset1, address _asset2, uint24 _feeTier, uint256 _amount) internal returns (uint256) {
@@ -976,12 +1010,27 @@ contract MarginModule is IOrderParams
     }
     
 
+    /// @dev The oracle's value of `amount` of `asset` in `base`: strict for a new loan, an owner's swap and a
+    /// deposit, the liquidation price for everything that protects the lender. Every order names priceOracle (_requirePriceOracle).
+    function _quote(bool strict, address base, address asset, uint256 amount) private view returns (uint256) {
+        IMarginOracle oracle = IMarginOracle(priceOracle);
+        return (strict ? oracle.getAmountOut : oracle.getLiquidationAmountOut)(base, asset, amount);
+    }
+
+    /// @dev A position that was never frozen has frozenTime 0, which is long past.
+    function _freezeLive(Position storage position) private view returns (bool) {
+        return block.timestamp - position.frozenTime <= MAX_FREEZE_DURATION;
+    }
+
+    function _baseCoversDebt(Position storage position) private view returns (bool) {
+        return position.balances[0] >= calculateDebtAmount(position);
+    }
+
     /// @dev Debt owed (principal plus accrued interest) and the position's holdings valued in the
     /// base asset through the order's oracle. Shared by every solvency check so the valuation rule
     /// exists in one place.
-    function _positionValue(uint256 positionId) internal view returns (uint256 requiredAmount, uint256 totalValueInBaseAsset) {
+    function _positionValue(uint256 positionId, bool strict) internal view returns (uint256 requiredAmount, uint256 totalValueInBaseAsset) {
         Position storage position = positions[positionId];
-        Oracle oracle = Oracle(orders[position.orderId].oracle);
 
         requiredAmount = calculateDebtAmount(position);
         // base asset is always at index 0
@@ -989,13 +1038,13 @@ contract MarginModule is IOrderParams
         address baseAsset = position.assets[0];
 
         for (uint256 i = 1; i < position.assets.length; i++) {
-            totalValueInBaseAsset += oracle.getAmountOut(baseAsset, position.assets[i], position.balances[i]);
+            totalValueInBaseAsset += _quote(strict, baseAsset, position.assets[i], position.balances[i]);
         }
     }
 
     function getPositionStatus(uint256 positionId) public view returns(uint256 expected_balance, uint256 actual_balance)
     {
-        return _positionValue(positionId);
+        return _positionValue(positionId, false);
     }
 
     // Price must be taken from the price source specified by the order owner.
@@ -1012,14 +1061,14 @@ contract MarginModule is IOrderParams
     }
 
     function subjectToLiquidation(uint256 positionId) public view returns (bool) {
-        (uint256 requiredAmount, uint256 totalValueInBaseAsset) = _positionValue(positionId);
+        (uint256 requiredAmount, uint256 totalValueInBaseAsset) = _positionValue(positionId, false);
         return totalValueInBaseAsset < _liquidationThreshold(positions[positionId].orderId, requiredAmount);
     }
 
     function subjectToLiquidationExtended(uint256 positionId) public view returns (bool _subjectToLiquidation, address liquidator, uint256 frozenTimestamp, bool liquidated, uint256 insolvensy_expected_time)
     {
         Position storage position = positions[positionId];
-        (uint256 requiredAmount, uint256 totalValueInBaseAsset) = _positionValue(positionId);
+        (uint256 requiredAmount, uint256 totalValueInBaseAsset) = _positionValue(positionId, false);
         uint256 threshold = _liquidationThreshold(position.orderId, requiredAmount);
 
         // insolvensy_expected_time is the moment interest alone would make the position
@@ -1060,8 +1109,8 @@ contract MarginModule is IOrderParams
     /// @dev subjectToLiquidation(), plus recording when the position is first seen worth less than
     /// its debt (cleared when it is seen above it again), which starts LENDER_WINDOW.
     function _requireLiquidatable(uint256 positionId) internal {
-        (uint256 debt, uint256 value) = _positionValue(positionId);
-        require(value < _liquidationThreshold(positions[positionId].orderId, debt), "MM23");
+        (uint256 debt, uint256 value) = _positionValue(positionId, false);
+        _check(value < _liquidationThreshold(positions[positionId].orderId, debt), 23);
         if (value >= debt) positionUnderwaterSince[positionId] = 0;
         else if (positionUnderwaterSince[positionId] == 0) positionUnderwaterSince[positionId] = block.timestamp;
     }
@@ -1078,11 +1127,11 @@ contract MarginModule is IOrderParams
         uint256 since = positionUnderwaterSince[positionId];
         inWindow = since != 0 && block.timestamp < since + LENDER_WINDOW;
         if (inWindow) {
-            require(_isLossLiquidator(positions[positionId].orderId, msg.sender), "MM38");
+            _check(_isLossLiquidator(positions[positionId].orderId, msg.sender), 38);
         }
     }
 
-    /// @dev A forced sale may fill up to FORCED_SWAP_MIN_OUT_BPS below the TWAP, so a position valued
+    /// @dev A forced sale may fill below the oracle's price (FORCED_SWAP_MIN_OUT_BPS, LIQUIDATION_BUY_BPS), so a position valued
     /// just above its debt can still leave the lender short once its holdings are sold. That sale
     /// realizes a loss as surely as one under water, so it starts the spell here and LENDER_WINDOW
     /// applies (bounty #94). A third party's attempt reverts, so the timestamp is kept only when the
@@ -1095,14 +1144,14 @@ contract MarginModule is IOrderParams
     function liquidate(uint256 positionId, address receiver) public nonReentrant {
         Position storage position = positions[positionId];
 
-        require(position.open, "MM22");
+        _check(position.open, 22);
         _requireLiquidatable(positionId);
 
         // A live freeze (placed earlier and not yet lapsed) completes the liquidation; otherwise this
         // call places or renews the freeze.
-        if (position.frozenTime > 0 && block.timestamp - position.frozenTime <= MAX_FREEZE_DURATION)
+        if (_freezeLive(position))
         {
-            require(block.timestamp > position.frozenTime, "MM24");
+            _check(block.timestamp > position.frozenTime, 24);
             _requireMayRealizeLoss(positionId);
             _liquidate(positionId, receiver);
             emit Liquidation(positionId, position.orderId, msg.sender, receiver);
@@ -1118,42 +1167,92 @@ contract MarginModule is IOrderParams
     /// @notice Sell `amount` of one of a frozen, liquidatable position's holdings into the base asset,
     /// through the same floored swap liquidate() uses, without closing the position. A position
     /// whose holdings are too large for the pool to absorb in one sale at FORCED_SWAP_MIN_OUT_BPS of
-    /// the TWAP could never be liquidated: the single all-at-once sale always missed the floor. Selling
-    /// in parts over several blocks lets the TWAP follow each part. liquidate() then finishes with
-    /// whatever is left; it pays the reward to that final caller.
+    /// the oracle's price can be sold in parts, while arbitrage brings the pool back after each one.
+    /// liquidate() then finishes with whatever is left; it pays the reward to that final caller.
     ///
     /// Steps are allowed only to the liquidator who placed the freeze and only while that freeze is
     /// live (within MAX_FREEZE_DURATION, at least one block old), exactly like the final sale: a
     /// lapsed freeze must be renewed with liquidate() first, which restores the block between the
     /// trigger and the sale, and the freezer's hour of exclusivity keeps steps from being used by
-    /// others to talk the TWAP down or to pull value out of a position they do not liquidate. The
+    /// others to pull value out of a position they do not liquidate. The
     /// one exception is LENDER_WINDOW: while the position is under water only the lender or its
     /// keeper may sell, and either may take over a freeze someone else placed.
-    function liquidateStep(uint256 positionId, address asset, uint256 amount) public nonReentrant {
+    function liquidateStep(uint256 positionId, address asset, uint256 amount) public {
+        _liquidateStep(positionId, asset, amount, false);
+    }
+
+    /// @notice As liquidateStep, but the caller buys the holdings itself, at LIQUIDATION_BUY_BPS of the
+    /// oracle's price, instead of selling them into a Dex223 pool. It works whatever the pool's price or
+    /// depth. The caller needs the base asset approved to this contract (or deposited, for ERC-223).
+    /// Once everything is bought, liquidate() closes the position without any swap.
+    ///
+    /// Anyone may buy while a freeze is live, not only the freezer: the price is fixed, and a borrower could
+    /// otherwise freeze its own position and leave no exit while the pool is off. LENDER_WINDOW still
+    /// applies. An amount above the holding buys all of it, so a deposit made just before cannot leave a
+    /// rest behind; send the purchases and liquidate() in one multicall to be sure of the reward.
+    ///
+    /// The lender may also buy from an expired loan that is not repaid, without a freeze, but only as much as
+    /// the base asset still lacks to cover the debt, and then close it (in one multicall, as interest runs on).
+    /// During a live freeze the lender buys like anyone else, or calls
+    /// unfreeze() first in the same multicall if the position has recovered. Without this,
+    /// a healthy position could not be closed while the pool is off.
+    function liquidateBuy(uint256 positionId, address asset, uint256 amount) public {
+        _liquidateStep(positionId, asset, amount, true);
+    }
+
+    function _buyPrice(address base, address asset, uint256 amount) private view returns (uint256) {
+        return _quote(false, base, asset, amount) * LIQUIDATION_BUY_BPS / 10000 + 1;
+    }
+
+    function _liquidateStep(uint256 positionId, address asset, uint256 amount, bool buy) private nonReentrant {
         Position storage position = positions[positionId];
 
-        require(
-            position.open && position.frozenTime > 0 && block.timestamp > position.frozenTime
-                && block.timestamp - position.frozenTime <= MAX_FREEZE_DURATION,
-            "MM26"
-        );
-        _requireLiquidatable(positionId);
-        // Under water during LENDER_WINDOW only the lender or its keeper may sell (MM38 above). If
-        // someone else holds the freeze (a bot, the borrower, or a liquidator who began stepping
-        // while the position was still above its debt), the lender or keeper takes it over;
-        // otherwise steps stay with the freezer.
-        if (_requireMayRealizeLoss(positionId) && !_isLossLiquidator(position.orderId, position.liquidator)) {
-            position.liquidator = msg.sender;
-        } else {
-            require(msg.sender == position.liquidator, "MM26");
+        bool expired = buy && position.open && block.timestamp >= position.deadline
+            && msg.sender == orders[position.orderId].owner && !_freezeLive(position) && !_baseCoversDebt(position);
+        if (!expired) {
+            _check(
+                position.open && _freezeLive(position) && block.timestamp > position.frozenTime,
+                26
+            );
+            _requireLiquidatable(positionId);
+            // Under water during LENDER_WINDOW only the lender or its keeper may sell (MM38 above). If
+            // someone else holds the freeze (a bot, the borrower, or a liquidator who began stepping
+            // while the position was still above its debt), the lender or keeper takes it over;
+            // otherwise steps stay with the freezer.
+            if (_requireMayRealizeLoss(positionId) && !_isLossLiquidator(position.orderId, position.liquidator)) {
+                position.liquidator = msg.sender;
+            } else {
+                _check(buy || msg.sender == position.liquidator, 26);
+            }
         }
         uint256 id = getAssetId(positionId, asset);
         // index 0 is the base asset, which is never sold. The swap itself rejects an amount above
         // the position's balance and a zero amount.
-        require(id > 0 && id < position.assets.length, "MM25");
+        _check(id > 0 && id < position.assets.length, 25);
 
-        _swapToBaseAsset(positionId, asset, amount);
-        (uint256 debt, uint256 value) = _positionValue(positionId);
+        if (buy) {
+            address base = position.assets[0];
+            if (amount > position.balances[id]) amount = position.balances[id];
+            // Rounded up, so that no amount is free.
+            uint256 price = _buyPrice(base, asset, amount);
+            if (expired) {
+                // No more than the debt still needs: the rest belongs to the borrower.
+                uint256 missing = calculateDebtAmount(position) - position.balances[0];
+                if (price > missing) {
+                    amount = amount * missing / price + 1; // at most the amount before, as missing < price
+                    price = _buyPrice(base, asset, amount);
+                    if (price < missing) price = missing; // rounding must not leave the debt a unit short
+                }
+            }
+            reduceAsset(positionId, asset, amount);
+            addAsset(positionId, base, price);
+            _receiveAsset(base, price);
+            emit MarginSwap(positionId, asset, base, amount, price);
+            _transferOut(asset, amount, msg.sender);
+        } else {
+            _swapToBaseAsset(positionId, asset, amount);
+        }
+        (uint256 debt, uint256 value) = _positionValue(positionId, false);
         if (value < debt) _requireMayRealizeSaleLoss(positionId);
     }
 
@@ -1165,8 +1264,8 @@ contract MarginModule is IOrderParams
     function unfreeze(uint256 positionId) public {
         Position storage position = positions[positionId];
 
-        require(position.open && position.frozenTime > 0, "MM26");
-        require(!subjectToLiquidation(positionId), "MM27");
+        _check(position.open && position.frozenTime > 0, 26);
+        _check(!subjectToLiquidation(positionId), 27);
 
         position.frozenTime = 0;
         position.liquidator = address(0);
@@ -1181,22 +1280,25 @@ contract MarginModule is IOrderParams
     function positionClose(uint256 positionId, bool autoWithdraw) public nonReentrant {
         Position storage position = positions[positionId];
         Order storage order = orders[position.orderId];
-        require(position.open, "MM28");
+        _check(position.open, 28);
 
         // Only position owner can close, or order owner after deadline
         if (msg.sender != position.owner) {
             bool isExpired = position.deadline <= block.timestamp;
-            require(isExpired && msg.sender == order.owner, "MM29");
+            _check(isExpired && msg.sender == order.owner, 29);
         }
 
         // A freeze on its own no longer blocks closing: the only thing a freeze protects is a
         // liquidation that is still due, and that is what the check below guards. A position that
         // recovered after being frozen repays the lender in full here instead of staying locked.
-        require(subjectToLiquidation(positionId) == false, "MM30");
+        // A position that already holds the whole debt in the base asset repays it without any sale, so it
+        // needs no price and can close while the oracle has none. Not while a freeze is live: the borrower
+        // could then take the reward from a liquidator who has just sold or bought its holdings.
+        _check((!_freezeLive(position) && _baseCoversDebt(position)) || !subjectToLiquidation(positionId), 30);
 
         // Sell other holdings only until the base asset covers the debt, then the debt must be
         // repaid in full. The liquidation fee goes back to the closer.
-        require(_settle(positionId, msg.sender, false) == 0, "MM31");
+        _check(_settle(positionId, msg.sender, false) == 0, 31);
 
         emit PositionClosed(positionId, msg.sender);
 
@@ -1228,14 +1330,14 @@ contract MarginModule is IOrderParams
     function _positionWithdraw(uint256 positionId, address asset) internal {
         Position storage position = positions[positionId];
         _requirePositionOwner(positionId);
-        require(!position.open, "MM32");
+        _check(!position.open, 32);
 
         uint256 id = getAssetId(positionId, asset);
-        require(id < position.assets.length, "MM25");
+        _check(id < position.assets.length, 25);
 
         uint256[] storage balances = position.balances;
         uint256 amount = balances[id];
-        require(amount > 0, "MM33");
+        _check(amount > 0, 33);
 
         reduceAsset(positionId, asset, amount);
         emit PositionWithdrawal(positionId, asset, amount);
@@ -1321,33 +1423,26 @@ contract MarginModule is IOrderParams
         return requiredAmount;
     }
 
-    function _getEquivalentInBaseAsset(address asset, uint256 amount, address baseAsset, uint256 orderId) internal view returns(uint256 baseAmount) {
-        if (asset == baseAsset) {
-            baseAmount = amount;
-        } else {
-            Order storage order = orders[orderId];
-            Oracle oracle = Oracle(order.oracle);
-            //(address poolAddress,,) = oracle.findPoolWithHighestLiquidity(asset, baseAsset);
-            //uint256 estimatedAsBase = oracle.getAmountOut(poolAddress, baseAsset, asset, amount);
-            uint256 _estimatedAsBase = oracle.getAmountOut(baseAsset, asset, amount);
-            baseAmount = _estimatedAsBase;
-        }
-
-        return baseAmount;
+    /// @dev A position's own holding was checked when it came in, and must stay sellable if a listing contract,
+    /// which the lender may control, drops it since. A fixed list never drops a token; there the check catches
+    /// a holding index that has come to point at another token (removeAsset moves the last one).
+    function _validateSold(uint256 positionId, address asset, uint256 idInWhitelist) private view {
+        if (!tokenlists[orders[positions[positionId].orderId].whitelist].isContract) _validateAsset(positionId, asset, idInWhitelist);
     }
-
 
     function _validateAsset(uint256 positionId, address asset, uint256 idInWhitelist) internal view {
         Position storage position = positions[positionId];
         Order storage order = orders[position.orderId];
+        // First, so that a listing contract that reverts cannot stop a top-up or a sale into the base asset.
+        if (order.baseAsset == asset || positionInitialCollateral[positionId] == asset) return;
         Tokenlist storage whitelist = tokenlists[order.whitelist];
 
         if (whitelist.isContract == true) {
             // Optimization: contract address stored as first element instead of separate var
             address _contract = whitelist.tokens[0];
-            require(IDex223Autolisting(_contract).isListed(asset) || order.baseAsset == asset || positionInitialCollateral[positionId] == asset);
+            require(IDex223Autolisting(_contract).isListed(asset));
         } else {
-            require(whitelist.tokens[idInWhitelist] == asset || order.baseAsset == asset || positionInitialCollateral[positionId] == asset);
+            require(whitelist.tokens[idInWhitelist] == asset);
         }
     }
 
@@ -1371,7 +1466,7 @@ contract MarginModule is IOrderParams
     /// or closed out (bounty #56).
     function _tokenCall(address token, bytes memory data) private {
         (bool success, bytes memory ret) = token.call(data);
-        require(success && (ret.length == 0 || abi.decode(ret, (bool))), "MM34");
+        _check(success && (ret.length == 0 || abi.decode(ret, (bool))), 34);
     }
 
     function _sendEth(uint256 amount, address receiver) internal {
@@ -1392,7 +1487,8 @@ contract MarginModule is IOrderParams
     /// position and updated the order counters: the payout hands control to `receiver`.
     function _payReward(uint256 orderId, address receiver) internal {
         (uint256 rewardAmount, address rewardAsset, ) = getOrderExpirationData(orderId);
-        _transferOut(rewardAsset, rewardAmount, receiver);
+        // A zero payout would still call the receiver, and a contract that refuses it could never close.
+        if (rewardAmount > 0) _transferOut(rewardAsset, rewardAmount, receiver);
     }
 
     function _receiveAsset(address asset, uint256 amount) internal {
@@ -1429,7 +1525,7 @@ contract MarginModule is IOrderParams
     // @audit-fix V1: nonReentrant guard on ERC-223 withdrawals
     function withdraw223(address asset) public nonReentrant {
         uint256 amount = erc223deposit[msg.sender][asset]; 
-        require(amount > 0, "MM35");
+        _check(amount > 0, 35);
 
         erc223deposit[msg.sender][asset] = 0;
         require(IERC223(asset).transfer(msg.sender, amount));
@@ -1449,24 +1545,16 @@ contract MarginModule is IOrderParams
     function _swapToBaseAsset(uint256 positionId, address asset, uint256 amount) internal returns (uint256) {
         Position storage position = positions[positionId];
         Order storage order = orders[position.orderId];
-        Oracle oracle = Oracle(order.oracle);
 
         // findPoolWithHighestLiquidity reverts with "Oracle: no pool found" when nothing is eligible.
-        (address pool,, uint24 fee) = oracle.findPoolWithHighestLiquidity(asset, order.baseAsset);
+        (,, uint24 fee) = IMarginOracle(priceOracle).findPoolWithHighestLiquidity(asset, order.baseAsset);
 
-        // Floor the output at FORCED_SWAP_MIN_OUT_BPS of the oracle's TWAP quote for this amount.
-        uint256 minOut = oracle.getAmountOut(order.baseAsset, asset, amount) * FORCED_SWAP_MIN_OUT_BPS / 10000;
+        // Floor the output at FORCED_SWAP_MIN_OUT_BPS of the oracle's quote for this amount.
+        uint256 minOut = _quote(false, order.baseAsset, asset, amount) * FORCED_SWAP_MIN_OUT_BPS / 10000;
 
-        // The base asset and the initial collateral need no list entry (_validateAsset accepts them at
-        // any index, and takeLoan refuses an empty list, so index 0 exists). Looking them up with
-        // getIdFromTokenlist reverted for a static list without them, and the position could then be
-        // neither liquidated nor closed (bounty #49).
-        uint256 listId = _listIndex(order.whitelist, asset);
-        if (_isErc223SideOf(pool, asset)) {
-            _marginSwap223Internal(positionId, getAssetId(positionId, asset), listId, 0, amount, order.baseAsset, fee, minOut);
-        } else {
-            _marginSwapInternal(positionId, getAssetId(positionId, asset), listId, 0, amount, order.baseAsset, fee, minOut, 0);
-        }
+        // No list check: the position already holds the asset, and one that has left the list since (an
+        // autolisting can drop it) must still be sellable.
+        _swap(positionId, asset, amount, order.baseAsset, fee, minOut, 0);
 
         // Return new base asset balance
         return position.balances[0]; 

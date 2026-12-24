@@ -2,8 +2,9 @@
 pragma solidity =0.7.6;
 
 interface IMarginModuleTakeLoan {
-    function takeLoan(uint256 _orderId, uint256 _amount, uint256 _collateralIdx, uint256 _collateralAmount)
+    function takeLoan(uint256 _orderId, uint256 _amount, uint256 _collateralIdx, uint256 _collateralAmount, bytes32 _terms)
         external payable;
+    function orderTerms(uint256 orderId) external view returns (bytes32);
     function positionIndex() external view returns (uint256);
     function liquidate(uint256 positionId, address receiver) external;
 }
@@ -116,7 +117,8 @@ contract ReentrantCollateralToken {
         if (armed && !reentered) {
             reentered = true;
             innerPositionIndexBefore = IMarginModuleTakeLoan(mm).positionIndex();
-            try IMarginModuleTakeLoan(mm).takeLoan(orderId, loanAmount, 0, collateralAmount) {
+            bytes32 terms = IMarginModuleTakeLoan(mm).orderTerms(orderId);
+            try IMarginModuleTakeLoan(mm).takeLoan(orderId, loanAmount, 0, collateralAmount, terms) {
                 innerSucceeded = true;
             } catch Error(string memory reason) {
                 innerError = reason;

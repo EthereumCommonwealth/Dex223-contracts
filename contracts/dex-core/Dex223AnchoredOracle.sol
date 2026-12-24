@@ -43,10 +43,9 @@ interface IDex223PoolOracle {
 ///      A token with no feed has no price here, so it cannot be collateral or a loan asset.
 ///      Give a TWAP second source a window no longer than `liquidationGrace`, so that one push of its pool
 ///      cannot last through the grace period.
-///      The margin module needs a new version before this contract is its oracle. Today it calls
-///      getAmountOut for liquidations and closing too, and it requires a forced sale to return 95% of the
-///      oracle's quote. That quote no longer follows the Dex223 pool down, so holding the pool 5% low would
-///      stop every forced sale: the new version needs a sale floor or a route that does not depend on it.
+///      Only a margin module with liquidateBuy may use this contract. Earlier ones (Sepolia v6 and before) call
+///      getAmountOut for liquidations too, and can only sell into a Dex223 pool at 95% of the oracle's quote,
+///      which holding that pool 5% low would stop.
 contract AnchoredOracle {
     enum Status { Ok, NoFeed, FeedDown, SecondDown, SecondDisagrees, PoolDown, PoolDisagrees }
 

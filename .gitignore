@@ -6,12 +6,14 @@
 /node_modules/
 .sepolia-reentrancy-state.json
 .sepolia-margin-e2e-state.json
+.sepolia-margin-e2e-state-rehearsal.json
 
 .playwright-mcp/
 dex223-sepolia-fixed.png
 
 # Fork rehearsal state is throwaway. deployments/mainnet.json is the real record and IS committed.
 deployments/fork.json
+deployments/*-rehearsal.json
 
 # Foundry build output (invariant suites in test-foundry/)
 /out-foundry/

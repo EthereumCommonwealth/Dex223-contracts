@@ -47,6 +47,9 @@ async function main() {
     s = new ethers.Wallet(process.env.SEPOLIA_DEPLOYER_KEY || fail('set SEPOLIA_DEPLOYER_KEY'), rpc)
   }
   if (!eq(s.address, DEPLOYER)) fail(`key is for ${s.address}`)
+  const mm = await ethers.getContractAt('contracts/dex-core/Dex223MarginModule.sol:MarginModule', st.marginModule, s)
+  // A module from before the terms check has no orderTerms: stop before anything is sent.
+  if (!(await mm.orderTerms(0).then(() => true, () => false))) fail(`module ${mm.target} has no orderTerms: it is older than this script`)
   // Deadlines from chain time, not the local clock: equal on a live network, and right on a fork whose clock was advanced.
   const now = (await rpc.getBlock('latest'))!.timestamp
   const rawEstimate = rpc.estimateGas.bind(rpc)
@@ -62,6 +65,9 @@ async function main() {
     console.log(`  ok    ${label}  ${tx.hash}`)
     return r
   }
+  // AnchoredOracle has no feed for RED or TOT1, so no loan between them can open: stop before anything is sent.
+  const feed = await new ethers.Contract(st.marginOracle, ['function getLiquidationAmountOut(address,address,uint256) view returns (uint256)'], rpc).getLiquidationAmountOut(RED, TOT1, ONE).then(() => true, () => false)
+  if (!feed) fail(`the margin oracle ${st.marginOracle} does not price RED and TOT1. Use scripts/sepolia-margin-e2e.ts, which trades test USDC and USDT`)
   const red = new ethers.Contract(RED, ERC20, s)
   const tot1 = new ethers.Contract(TOT1, ERC20, s)
   for (const [t, c] of [[RED, red], [TOT1, tot1]] as const) {
@@ -81,7 +87,6 @@ async function main() {
   console.log(`        received ${ethers.formatEther((await tot1.balanceOf(DEPLOYER)) - before)} TOT1`)
 
   // 2-3. Lending order
-  const mm = await ethers.getContractAt('contracts/dex-core/Dex223MarginModule.sol:MarginModule', st.marginModule, s)
   const list = [RED, TOT1]
   await send('addTokenlist [RED, TOT1]', mm.addTokenlist(list, false, await fees()))
   const whitelistId = await predictTokenListsID(list, false)
@@ -105,7 +110,7 @@ async function main() {
 
   // 4. Borrow 10 RED against 5 TOT1 (3x), trade, close
   const positionId = await mm.positionIndex()
-  await send(`takeLoan: position #${positionId}, 10 RED on 5 TOT1`, mm.takeLoan(orderId, 10n * ONE, 0, 5n * ONE, await fees()))
+  await send(`takeLoan: position #${positionId}, 10 RED on 5 TOT1`, mm.takeLoan(orderId, 10n * ONE, 0, 5n * ONE, await mm.orderTerms(orderId), await fees()))
   console.log(`        liquidatable: ${await mm.subjectToLiquidation(positionId)}`)
   await send('marginSwap: 4 RED -> TOT1 inside the position', mm.marginSwap(positionId, 0, 0, 1, 4n * ONE, TOT1, 3000, 1n, 0, await fees()))
   console.log(`        holdings ${(await mm.getPositionBalances(positionId)).map((b: bigint) => ethers.formatEther(b)).join(' / ')}`)

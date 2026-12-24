@@ -23,7 +23,7 @@ describe('MarginModule: ERC-20 / ERC-223 swap accounting and the position counte
     const [wallet, , , liquidator] = await ethers.getSigners()
     await useRealTimePoolLib(factory)
 
-    const oracle = await (await ethers.getContractFactory('contracts/dex-core/Dex223Oracle.sol:Oracle')).deploy(factory.target, TWAP_WINDOW)
+    const oracle = await (await ethers.getContractFactory('MarginTestOracle')).deploy(factory.target, TWAP_WINDOW)
     const mm = await (await ethers.getContractFactory('MarginModule')).deploy(factory.target, router.target, oracle.target)
 
     const base = tokens[0]       // ERC-20 base token
@@ -82,7 +82,7 @@ describe('MarginModule: ERC-20 / ERC-223 swap accounting and the position counte
     // Borrower deposits 2 ERC-223 collat223 and borrows 1 ERC-20 base.
     const collatAmt = expandTo18Decimals(2)
     await collat223['transfer(address,uint256)'](mm.target, collatAmt)
-    await mm.takeLoan(0, expandTo18Decimals(1), 0, collatAmt)
+    await mm.takeLoan(0, expandTo18Decimals(1), 0, collatAmt, await mm.orderTerms(0))
 
     // After 30 days the debt is 1.5 base; the position holds 1 base + 2 collat223.
     await time.increase(30 * DAY)
@@ -127,7 +127,7 @@ describe('MarginModule: ERC-20 / ERC-223 swap accounting and the position counte
     await mm.orderDepositToken(0, depositAmt)
 
     await collat.approve(mm.target, ethers.MaxUint256)
-    await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+    await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await mm.orderTerms(0))
 
     // ERC-20 collat (asset 1) into ERC-223 base223 (whitelist id 0). Used to revert: the router
     // was asked for tokenOut = base223 with prefer223Out = false, a pool that does not exist.
@@ -168,7 +168,7 @@ describe('MarginModule: ERC-20 / ERC-223 swap accounting and the position counte
     await base.approve(mm.target, ethers.MaxUint256)
     await collat.approve(mm.target, ethers.MaxUint256)
     await mm.orderDepositToken(0, expandTo18Decimals(50))
-    await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(5))
+    await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(5), await mm.orderTerms(0))
 
     const pool = await ethers.getContractAt('contracts/interfaces/IUniswapV3Pool.sol:IUniswapV3Pool', poolAddr)
     const currentSqrtPrice = (await pool.slot0()).sqrtPriceX96
@@ -206,7 +206,7 @@ describe('MarginModule: ERC-20 / ERC-223 swap accounting and the position counte
     await base.approve(mm.target, ethers.MaxUint256)
     await mm.orderDepositToken(0, expandTo18Decimals(1))
 
-    for (let i = 0; i < 300; i++) await mm.takeLoan(0, 1n, 0, 1n)
+    for (let i = 0; i < 300; i++) await mm.takeLoan(0, 1n, 0, 1n, await mm.orderTerms(0))
     // The counter was a uint8: the 256th loan wrapped it to 0 and the lender could then
     // modifyOrder (and so the liquidation reward) under 300 live positions.
     expect((await mm.order_status(0)).positions).to.eq(300n)

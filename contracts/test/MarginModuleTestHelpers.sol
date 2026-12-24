@@ -8,6 +8,7 @@ pragma abicoder v2;
 // compile with revert strings stripped so that UtilityModuleCfg would fit under EIP-170.
 
 import '../dex-core/Dex223MarginModule.sol';
+import '../dex-core/Dex223Oracle.sol';
 
 /// @dev The token list of a position's order, read through the module's public getters. The module no
 /// longer has a getPositionTokenlistID view: it was cut to keep MarginModule under EIP-170.
@@ -418,7 +419,7 @@ contract UtilityModuleCfg is IOrderParams, IMintParams, IExactInputSingleParams
         _params.duration                = 4800;
         _params.minLoan                 = 0;
         _params.liquidationRewardAmount = 103;
-        _params.liquidationRewardAsset  = liq_token;
+        _params.liquidationRewardAsset  = token1;
         _params.asset                   = token1;
         _params.deadline                = 4294967290; // Infinity.
         _params.currencyLimit           = 4;
@@ -465,7 +466,7 @@ contract UtilityModuleCfg is IOrderParams, IMintParams, IExactInputSingleParams
         _params.duration                = 4800;
         _params.minLoan                 = 0;
         _params.liquidationRewardAmount = 103;
-        _params.liquidationRewardAsset  = liq_token;
+        _params.liquidationRewardAsset  = token1;
         _params.asset                   = token1;
         _params.deadline                = 4294967290; // Infinity.
         _params.currencyLimit           = 4;
@@ -518,7 +519,8 @@ contract UtilityModuleCfg is IOrderParams, IMintParams, IExactInputSingleParams
             last_order_id,
             50 * 10**18,
             0,
-            25 * 10**18 // 250 -> 750 >>> 3x leverage.
+            25 * 10**18, // 250 -> 750 >>> 3x leverage.
+            MarginModule(margin_module).orderTerms(last_order_id)
         );
 
         last_position_id = MarginModule(margin_module).positionIndex() - 1;
@@ -537,7 +539,8 @@ contract UtilityModuleCfg is IOrderParams, IMintParams, IExactInputSingleParams
             _orderId,
             _amountToTake,
             0,
-            _collateral // Must not exceed max leverage here.
+            _collateral, // Must not exceed max leverage here.
+            MarginModule(margin_module).orderTerms(_orderId)
         );
 
         last_position_id = MarginModule(margin_module).positionIndex() - 1;
@@ -1092,7 +1095,7 @@ contract UtilityModuleCfg2 is IOrderParams, IMintParams, IExactInputSingleParams
         _params.duration                = 4800;
         _params.minLoan                 = 0;
         _params.liquidationRewardAmount = 103;
-        _params.liquidationRewardAsset  = liq_token;
+        _params.liquidationRewardAsset  = test_group[_groupId].token1;
         _params.asset                   = test_group[_groupId].token1;
         _params.deadline                = 4294967290; // Infinity.
         _params.currencyLimit           = 4;
@@ -1141,7 +1144,7 @@ contract UtilityModuleCfg2 is IOrderParams, IMintParams, IExactInputSingleParams
         _params.duration                = 4800;
         _params.minLoan                 = 0;
         _params.liquidationRewardAmount = 103;
-        _params.liquidationRewardAsset  = liq_token;
+        _params.liquidationRewardAsset  = test_group[_groupId].token1;
         _params.asset                   = test_group[_groupId].token1;
         _params.deadline                = 4294967290; // Infinity.
         _params.currencyLimit           = 4;
@@ -1192,7 +1195,7 @@ contract UtilityModuleCfg2 is IOrderParams, IMintParams, IExactInputSingleParams
         _params.duration                = 4800;
         _params.minLoan                 = 0;
         _params.liquidationRewardAmount = 103;
-        _params.liquidationRewardAsset  = liq_token;
+        _params.liquidationRewardAsset  = test_group[_groupId].token1;
         _params.asset                   = test_group[_groupId].token1;
         _params.deadline                = 4294967290; // Infinity.
         _params.currencyLimit           = 4;
@@ -1237,7 +1240,8 @@ contract UtilityModuleCfg2 is IOrderParams, IMintParams, IExactInputSingleParams
             test_group[_groupId].orderId,
             50 * 10**18,
             0,
-            25 * 10**18 // 250 -> 750 >>> 3x leverage.
+            25 * 10**18, // 250 -> 750 >>> 3x leverage.
+            MarginModule(margin_module).orderTerms(test_group[_groupId].orderId)
         );
 
         test_group[_groupId].positionId = MarginModule(margin_module).positionIndex() - 1;
@@ -1832,7 +1836,7 @@ contract UtilityBulkPositionCreator is IOrderParams, IMintParams, IExactInputSin
         _params.duration                = 4800;
         _params.minLoan                 = 0;
         _params.liquidationRewardAmount = 103;
-        _params.liquidationRewardAsset  = liq_token;
+        _params.liquidationRewardAsset  = test_group[_groupId].token1;
         _params.asset                   = test_group[_groupId].token1;
         _params.deadline                = 4294967290; // Infinity.
         _params.currencyLimit           = 4;
@@ -1884,7 +1888,8 @@ contract UtilityBulkPositionCreator is IOrderParams, IMintParams, IExactInputSin
             test_group[_groupId].orderId,
             50 * 10**18,
             0,
-            25 * 10**18 // 250 -> 750 >>> 3x leverage.
+            25 * 10**18, // 250 -> 750 >>> 3x leverage.
+            MarginModule(margin_module).orderTerms(test_group[_groupId].orderId)
         );
 
         test_group[_groupId].positionId = MarginModule(margin_module).positionIndex() - 1;
