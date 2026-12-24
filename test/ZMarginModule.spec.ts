@@ -463,6 +463,15 @@ describe('MarginModule', () => {
       expect(await c.usdt.balanceOf(c.mm.target)).to.eq(0n)
     })
 
+    it('on a fixed list, a sale naming another token than the one at that index is refused', async () => {
+      const c = await usdtPosition()
+      const id = await c.mm.getAssetId(0, c.usdt.target)
+      const held = (await c.mm.getPositionBalances(0))[Number(id)]
+      const sell = (listId: number) => c.mm.marginSwap(0, id, listId, 0, held, c.base.target, FeeAmount.MEDIUM, 0, 0)
+      await expect(sell(1)).to.be.reverted
+      await expect(sell(2)).to.emit(c.mm, 'MarginSwap')
+    })
+
     it('USDT can be deposited into a position and lent', async () => {
       const c = await usdtPosition()
       await c.usdt.approve(c.mm.target, ethers.MaxUint256)

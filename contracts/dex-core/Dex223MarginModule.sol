@@ -862,7 +862,7 @@ contract MarginModule is IOrderParams
     function marginSwap(
         uint256 _positionId,
         uint256 _assetId1,
-        uint256 _whitelistId1, // Not used: the asset sold is not checked against the list. Kept for callers.
+        uint256 _whitelistId1, // Index of the asset sold in the token list; ignored for an auto-listing contract.
         uint256 _whitelistId2, // Index of _asset2 in the token list; ignored for an auto-listing contract.
         uint256 _amount,
         address _asset2,
@@ -876,8 +876,7 @@ contract MarginModule is IOrderParams
         // keep the difference. Liquidation now always sells through _swapToBaseAsset and its floor.
         _requirePositionOwner(_positionId);
         address _asset1 = positions[_positionId].assets[_assetId1];
-        // Only what is bought has to be on the list. The position's own holding was checked when it came in, and
-        // must stay sellable if the list drops it since: with a listing contract, the lender may control that.
+        _validateSold(_positionId, _asset1, _whitelistId1);
         _validateAsset(_positionId, _asset2, _whitelistId2);
         (uint256 amountIn, uint256 amountOut) = _swap(_positionId, _asset1, _amount, _asset2, _feeTier, _minAmountOut, _priceLimitX96);
         _requireSolventAfterSwap(_positionId, !_isFairSale(_positionId, _asset1, _asset2, amountIn, amountOut));
@@ -1422,6 +1421,13 @@ contract MarginModule is IOrderParams
             requiredAmount -= baseBalance;
         }
         return requiredAmount;
+    }
+
+    /// @dev A position's own holding was checked when it came in, and must stay sellable if a listing contract,
+    /// which the lender may control, drops it since. A fixed list never drops a token; there the check catches
+    /// a holding index that has come to point at another token (removeAsset moves the last one).
+    function _validateSold(uint256 positionId, address asset, uint256 idInWhitelist) private view {
+        if (!tokenlists[orders[positions[positionId].orderId].whitelist].isContract) _validateAsset(positionId, asset, idInWhitelist);
     }
 
     function _validateAsset(uint256 positionId, address asset, uint256 idInWhitelist) internal view {
