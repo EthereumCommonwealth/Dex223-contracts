@@ -175,6 +175,7 @@ contract AnchoredOracle {
     ///         owner key can go back up to the approved limit at once.
     function lockPoolDeviation() external onlyOwner {
         approvedPoolDeviationBps = maxPoolDeviationBps;
+        changeCount[address(0)]++;
         emit PoolDeviationLocked(maxPoolDeviationBps);
     }
 
