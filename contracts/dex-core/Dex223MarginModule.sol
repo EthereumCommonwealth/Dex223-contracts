@@ -771,6 +771,8 @@ contract MarginModule is IOrderParams
         positionInitialCollateral[_positionId] = order.collateralAssets[_collateralIdx];
         positions[_positionId] = _newPosition;
 
+        // Counted before any token call: an open position is what keeps the order's terms fixed (MM04).
+        order_status[_orderId].positions++;
         order.balance -= _amount;
         addAsset(_positionId, order.baseAsset, _amount);
         addAsset(_positionId, order.collateralAssets[_collateralIdx], _collateralAmount);
@@ -811,11 +813,6 @@ contract MarginModule is IOrderParams
         // This automatically checks if all the collateral that was paid satisfies the criteria set by the lender.
 
         require(!subjectToLiquidation(_positionId), "MM19");
-
-        // Increment the amount of active positions associated with the parent order,
-        // we are tracking the active positions to make sure that the Order owner
-        // will not modify an Order that has any active positins.
-        order_status[_orderId].positions++;
 
         emit PositionOpened(_positionId, msg.sender, _amount, order.baseAsset, order.collateralAssets[_collateralIdx], _collateralAmount);
         emit InitialLeverage(_positionId, ((collateralEquivalentInBaseAsset + _amount) * 100 / collateralEquivalentInBaseAsset));
@@ -858,20 +855,20 @@ contract MarginModule is IOrderParams
     /// the borrowed funds into a pool they control at any price and walk away with the loan, leaving
     /// the lender with only the collateral. What the position still holds is valued at the strict price,
     /// as for a new loan: at the liquidation price, a token whose feed is wrong could stand in for the
-    /// loan. A swap that leaves only the base asset needs no price, and a fair sale (_isFairSale) moves no
-    /// value out, so the liquidation price is enough for what is left.
+    /// loan. A swap that leaves only the base asset needs no price, and a fair sale (_isFairSale) moves at
+    /// most 3% of what it sells out, so the liquidation price is enough for what is left.
     function _requireSolventAfterSwap(uint256 _positionId, bool strict) private {
         (uint256 debt, uint256 value) = _positionValue(_positionId, strict);
         require(value >= _liquidationThreshold(positions[_positionId].orderId, debt), "MM20");
         positionUnderwaterSince[_positionId] = 0;
     }
 
-    /// @dev A sale into the base asset for at least FORCED_SWAP_MIN_OUT_BPS of the liquidation price. It lets an
+    /// @dev A sale into the base asset for at least LIQUIDATION_BUY_BPS of the liquidation price. It lets an
     /// owner reduce risk one holding at a time while the strict price of another holding is unavailable.
     function _isFairSale(uint256 positionId, address asset, address buy, uint256 amountIn, uint256 amountOut) private view returns (bool) {
         if (buy != positions[positionId].assets[0]) return false;
         try IMarginOracle(priceOracle).getLiquidationAmountOut(buy, asset, amountIn) returns (uint256 fair) {
-            return amountOut >= fair * FORCED_SWAP_MIN_OUT_BPS / 10000;
+            return amountOut >= fair * LIQUIDATION_BUY_BPS / 10000;
         } catch {
             return false;
         }
@@ -1163,9 +1160,10 @@ contract MarginModule is IOrderParams
     /// applies. An amount above the holding buys all of it, so a deposit made just before cannot leave a
     /// rest behind; send the purchases and liquidate() in one multicall to be sure of the reward.
     ///
-    /// The lender may also buy from an expired loan that is not repaid, frozen or not, but only as much as the
-    /// base asset still lacks to cover the debt, and then close it (in one multicall, as interest runs on): a healthy position could otherwise not be closed while the pool
-    /// is off.
+    /// The lender may also buy from an expired loan that is not repaid, without a freeze, but only as much as
+    /// the base asset still lacks to cover the debt, and then close it (in one multicall, as interest runs on).
+    /// During a live freeze the lender buys like anyone else. Without this,
+    /// a healthy position could not be closed while the pool is off.
     function liquidateBuy(uint256 positionId, address asset, uint256 amount) public {
         _liquidateStep(positionId, asset, amount, true);
     }
@@ -1178,7 +1176,7 @@ contract MarginModule is IOrderParams
         Position storage position = positions[positionId];
 
         bool expired = buy && position.open && block.timestamp >= position.deadline
-            && msg.sender == orders[position.orderId].owner && !_baseCoversDebt(position);
+            && msg.sender == orders[position.orderId].owner && !_freezeLive(position) && !_baseCoversDebt(position);
         if (!expired) {
             require(
                 position.open && _freezeLive(position) && block.timestamp > position.frozenTime,
@@ -1209,8 +1207,7 @@ contract MarginModule is IOrderParams
                 // No more than the debt still needs: the rest belongs to the borrower.
                 uint256 missing = calculateDebtAmount(position) - position.balances[0];
                 if (price > missing) {
-                    amount = amount * missing / price + 1;
-                    if (amount > position.balances[id]) amount = position.balances[id];
+                    amount = amount * missing / price + 1; // at most the amount before, as missing < price
                     price = _buyPrice(base, asset, amount);
                     if (price < missing) price = missing; // rounding must not leave the debt a unit short
                 }

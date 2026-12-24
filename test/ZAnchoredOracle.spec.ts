@@ -829,6 +829,22 @@ describe('AnchoredOracle', () => {
         await expect(c.mm.positionClose(0, false)).to.emit(c.mm, 'PositionClosed')
       })
 
+      it('during a live freeze the lender can buy everything from an expired loan and finish', async () => {
+        const c = await loadFixture(leveraged)
+        const [, , third] = await ethers.getSigners()
+        await time.increase(30 * DAY)
+        await c.feeds.base.set(usd8(1))
+        await c.dump(expandTo18Decimals(300))
+        await c.feeds.base.set(usd8(1))
+        await frozen(c, 0.77, c.other)
+        const call = (fn: string, args: any[]) => c.mm.interface.encodeFunctionData(fn, args)
+        await expect(c.mm.multicall([
+          call('liquidateBuy', [0, c.collat.target, ethers.MaxUint256]),
+          call('liquidate', [0, third.address]),
+        ])).to.emit(c.mm, 'Liquidation')
+        expect((await c.mm.orders(0)).balance).to.be.gte(expandTo18Decimals(100))
+      })
+
       it('a holding taken off the token list can no longer be bought, but can still be sold to close', async () => {
         const c = await loadFixture(withOrder)
         const listing: any = await deploy('TestTokenList')
