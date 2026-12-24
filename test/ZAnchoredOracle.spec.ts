@@ -692,14 +692,16 @@ describe('AnchoredOracle', () => {
         await c.mm.positionWithdraw(0, c.base.target)
       })
 
-      it('only the freezer buys, only what the position holds, and only while it is liquidatable', async () => {
+      it('buys only what the position holds, and only while it is frozen and liquidatable', async () => {
         const c = await loadFixture(leveraged)
         const buy = (who: any, asset: any, amount: bigint) => c.mm.connect(who).liquidateBuy(0, asset.target, amount)
         await expect(buy(c.other, c.collat, ONE)).to.be.revertedWith('MM26')
         await frozen(c, 0.77, c.other)
-        await expect(buy(c.wallet, c.collat, ONE)).to.be.revertedWith('MM26')
+        await time.increase(HOUR)
+        await expect(buy(c.other, c.collat, ONE)).to.be.revertedWith('MM26')
+        await c.mm.connect(c.other).liquidate(0, c.other.address)
+        await time.increase(2)
         await expect(buy(c.other, c.base, ONE)).to.be.revertedWith('MM25')
-        await expect(buy(c.other, c.collat, c.holding + 1n)).to.be.reverted
         await expect(buy(c.other, c.collat, 0n)).to.be.reverted
         await c.base.connect(c.other).approve(c.mm.target, 0)
         await expect(buy(c.other, c.collat, ONE)).to.be.reverted
@@ -740,11 +742,98 @@ describe('AnchoredOracle', () => {
         expect((await c.mm.orders(0)).balance).to.be.gte(expandTo18Decimals(100))
       })
 
-      it('an owner can still trade out while the pool is off the market', async () => {
+      it('while the pool is off, an owner can only swap everything back to the base asset', async () => {
         const c = await loadFixture(leveraged)
+        await c.mm.takeLoan(0, DEBT, 0, 4n * ONE)
         await c.pump(expandTo18Decimals(60))
+        const swap = (id: number, from: number, amount: bigint) =>
+          c.mm.marginSwap(id, from, from, 1 - from, amount, from ? c.base.target : c.collat.target, FeeAmount.MEDIUM, 0, 0)
         await expect(c.mm.takeLoan(0, ONE, 0, ONE)).to.be.revertedWith('AO: pool price off')
-        await c.mm.marginSwap(0, 1, 1, 0, 5n * ONE, c.base.target, FeeAmount.MEDIUM, 0, 0)
+        // The loan's money cannot go into a token at a price the strict check refuses.
+        await expect(swap(1, 0, ONE)).to.be.revertedWith('AO: pool price off')
+        await expect(swap(0, 1, 5n * ONE)).to.be.revertedWith('AO: pool price off')
+        await swap(0, 1, c.holding)
+        expect(await c.mm.getPositionAssets(0)).to.deep.eq([c.base.target])
+        // Nor can such a token be added to hold up the position's value.
+        await expect(c.mm.positionDeposit(1, c.collat.target, 1, ONE)).to.be.revertedWith('AO: pool price off')
+        await c.mm.positionDeposit(1, c.base.target, 0, ONE)
+      })
+
+      it('a borrower cannot keep others out by freezing its own position, or by adding dust', async () => {
+        const c = await loadFixture(leveraged)
+        await c.price(0.77)
+        await c.mm.liquidate(0, c.wallet.address) // the borrower
+        await time.increase(2)
+        await expect(c.mm.positionDeposit(0, c.collat.target, 1, 1n)).to.be.revertedWith('AO: pool price off')
+        await c.mm.connect(c.other).liquidateBuy(0, c.collat.target, c.holding - 1n) // leaves one unit
+        await expect(c.mm.connect(c.other).liquidate(0, c.other.address)).to.be.reverted // sells for nothing
+        const call = (fn: string, args: any[]) => c.mm.interface.encodeFunctionData(fn, args)
+        await expect(c.mm.connect(c.other).multicall([
+          call('liquidateBuy', [0, c.collat.target, ethers.MaxUint256]),
+          call('liquidate', [0, c.other.address]),
+        ])).to.emit(c.mm, 'Liquidation')
+      })
+
+      it('a borrower cannot close under a freeze to take the reward from the liquidator', async () => {
+        const c = await loadFixture(leveraged)
+        await frozen(c, 0.77, c.other)
+        await c.mm.connect(c.other).liquidateBuy(0, c.collat.target, 135n * ONE / 10n)
+        const [baseHeld] = await c.mm.getPositionBalances(0)
+        expect(baseHeld).to.be.gt((await c.mm.getPositionStatus(0)).expected_balance)
+        await expect(c.mm.positionClose(0, false)).to.be.revertedWith('MM30')
+      })
+
+      it('the lender can recover an expired, healthy loan while the pool is low', async () => {
+        const c = await loadFixture(leveraged)
+        const [, , third] = await ethers.getSigners()
+        // `third` borrows, so that the lender (wallet) is not the borrower.
+        await c.collat.transfer(third.address, 4n * ONE)
+        await c.base.transfer(third.address, ONE)
+        for (const t of [c.base, c.collat]) await t.connect(third).approve(c.mm.target, ethers.MaxUint256)
+        await c.mm.connect(third).takeLoan(0, DEBT, 0, 4n * ONE)
+        await c.mm.connect(third).marginSwap(1, 0, 0, 1, DEBT, c.collat.target, FeeAmount.MEDIUM, 0, 0)
+        await c.dump(expandTo18Decimals(300))
+        const buy = (by: any) => c.mm.connect(by).liquidateBuy(1, c.collat.target, 11n * ONE)
+        await expect(buy(c.wallet)).to.be.revertedWith('MM26')
+        await time.increase(30 * DAY)
+        for (const f of [c.feeds.base, c.feeds.collat]) await f.set(usd8(1))
+        await expect(c.mm.positionClose(1, false)).to.be.revertedWith('Too little received')
+        await expect(buy(c.other)).to.be.revertedWith('MM26')
+        await buy(c.wallet)
+        await expect(buy(c.wallet)).to.be.revertedWith('MM26') // the debt is covered
+        await expect(c.mm.positionClose(1, false)).to.emit(c.mm, 'PositionClosed')
+        await c.mm.connect(third).positionWithdraw(1, c.collat.target)
+      })
+
+      it('a holding taken off the token list can no longer be bought, but can still be sold to close', async () => {
+        const c = await loadFixture(withOrder)
+        const listing: any = await deploy('TestTokenList')
+        await listing.set(c.collat.target, true)
+        await c.mm.addTokenlist([listing.target], true)
+        await c.mm.createOrder({
+          whitelistId: ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(['bool', 'address[]'], [true, [listing.target]])),
+          interestRate: 10n, duration: BigInt(30 * DAY), minLoan: 1n,
+          liquidationRewardAmount: E18 / 1000n, liquidationRewardAsset: c.base.target, asset: c.base.target,
+          deadline: BigInt((await time.latest()) + 365 * DAY), currencyLimit: 5n, leverage: 5n,
+          oracle: c.oracle.target, collateral: [c.base.target],
+        })
+        await c.mm.setOrderStatus(1, true)
+        await c.mm.orderDepositToken(1, expandTo18Decimals(100))
+        await c.mm.takeLoan(1, DEBT, 0, 4n * ONE)
+        const swap = (amount: bigint) => c.mm.marginSwap(0, 0, 0, 0, amount, c.collat.target, FeeAmount.MEDIUM, 0, 0)
+        await swap(DEBT)
+        await listing.set(c.collat.target, false)
+        await expect(swap(ONE)).to.be.reverted
+        await expect(c.mm.positionClose(0, false)).to.emit(c.mm, 'PositionClosed')
+      })
+
+      it('a base top-up works without a price, also after the position was seen under water', async () => {
+        const c = await loadFixture(leveraged)
+        await frozen(c, 0.7, c.other)
+        expect(await c.mm.positionUnderwaterSince(0)).to.be.gt(0n)
+        await c.feeds.collat.setBroken(true)
+        await c.mm.positionDeposit(0, c.base.target, 0, 11n * ONE)
+        expect(await c.mm.positionUnderwaterSince(0)).to.eq(0n)
       })
     })
   })

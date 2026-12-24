@@ -95,7 +95,15 @@ async function preflight() {
   }
 }
 
+/** The margin module only accepts an oracle with a liquidation price (AnchoredOracle), and that one needs
+ *  its price feeds set, the pools checked and `finishSetup` called. This script still deploys the plain
+ *  pool oracle, so it stops here, before any transaction. */
+function assertMarginOracleSupported(): void {
+  fail('this script deploys Dex223Oracle, which the margin module refuses. Add the AnchoredOracle deployment and its token setup first.')
+}
+
 async function main() {
+  assertMarginOracleSupported()
   await preflight()
   const deployer = await signer()
   console.log(`deployer ${DEPLOYER}  ${ethers.formatEther(await ethers.provider.getBalance(DEPLOYER))} ETH`)

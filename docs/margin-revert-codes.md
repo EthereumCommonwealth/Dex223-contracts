@@ -55,5 +55,19 @@ liquidation for 24 hours; inside the 10% buffer and after the window, anyone may
 `MM02` is also the constructor's answer to an oracle whose `liquidationGrace` is zero. An oracle without
 that function (`Dex223Oracle` on its own) makes the deployment revert without a code.
 
-`liquidateBuy` uses the same codes as `liquidateStep`: `MM23`, `MM25`, `MM26`, `MM34` (payment refused by the
-token) and `MM38`.
+`liquidateBuy` uses the same codes as `liquidateStep`: `MM23`, `MM25`, `MM26` (not frozen; the lender may also
+buy from a loan that is past its deadline and not yet covered), `MM34` (payment refused by the token) and `MM38`.
+
+## Liquidating without the pool
+
+`liquidate` and `liquidateStep` sell in the Dex223 pool for at least 95% of the oracle price. When the pool
+cannot pay that, use `liquidateBuy(positionId, asset, amount)`: the caller pays the position 97% of the
+oracle's liquidation price in the base asset and receives the holding. An amount above the holding buys all
+of it. Approve the base asset to the module first.
+
+- Send the last `liquidateBuy` and the closing `liquidate` in one `multicall`, so nobody else can take the
+  reward in between.
+- Do not remove a token from the oracle while an open order lists it: a position that holds it can then not
+  be valued, so it can be neither liquidated nor, unless its base asset covers the debt, closed.
+- Swaps by the owner, new loans and deposits of other tokens need the oracle's strict price. While the pool is
+  away from the market, an owner can only swap a holding completely back to the base asset.
