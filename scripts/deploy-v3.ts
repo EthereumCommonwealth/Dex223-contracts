@@ -63,7 +63,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import { assertPoolHash } from './pool-hash'
 import { mined as minedOn } from './tx-wait'
-import { MARGIN_FOLLOW_UP, POOL_TWAP_WINDOW, anchoredOracleArgs, assertNoDroppedTokens, checkMarginOracleConfig, errorText, marginOracleChecks, marginOracleConfig, preflightMarginOracle, recordSetToken, setTokenArgs, tokenIsSet, twapSourceArgs } from './margin-oracle'
+import { MARGIN_FOLLOW_UP, POOL_TWAP_WINDOW, anchoredOracleArgs, assertNoDroppedTokens, assertNothingPending, checkMarginOracleConfig, errorText, marginOracleChecks, marginOracleConfig, preflightMarginOracle, recordSetToken, setTokenArgs, tokenIsSet, twapSourceArgs } from './margin-oracle'
 import { NFT_DESCRIPTOR_LIB_FQN, POSITION_DESCRIPTOR_FQN, descriptorLibraries, nativeCurrencyLabel } from './position-descriptor'
 
 const FQN = {
@@ -336,18 +336,19 @@ async function preflight(c: Chain, state: Record<string, string>) {
     const size = ((await artifacts.readArtifact(fqn)).deployedBytecode.length - 2) / 2
     if (size > EIP170) fail(`${fqn} is ${size} bytes, over the EIP-170 limit of ${EIP170}`)
   }
-  await preflightMarginOracle(ethers.provider, marginOracleConfig(c.chainId), state.startNonce !== undefined)
+  await preflightMarginOracle(ethers.provider, marginOracleConfig(c.chainId), state)
   return poolHash
 }
 
 // The module is on chain and the oracle's setup is not closed yet.
-let setupOpen = false
+let setupOpen = () => false
 
 async function main() {
   applyGasMargin()
   const { c, rehearsal } = await chainAndMode()
   const stateFile = path.join(process.cwd(), 'deployments', `${network.name}-${c.stateName}.json`)
   const state: Record<string, string> = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : {}
+  setupOpen = () => !!(state.marginModule && !state['done:marginOracle.finishSetup()'])
   const save = () => { fs.mkdirSync(path.dirname(stateFile), { recursive: true }); fs.writeFileSync(stateFile, JSON.stringify(state, null, 2)) }
 
   console.log('='.repeat(90))
@@ -356,6 +357,8 @@ async function main() {
   const poolHash = await preflight(c, state)
   const s = rehearsal ? await rehearsalSigner(c.deployer) : (await ethers.getSigners())[0]
   if (!eq(await s.getAddress(), c.deployer)) fail(`signer is ${await s.getAddress()}, expected deployer ${c.deployer}`)
+
+  await assertNothingPending(ethers.provider, c.deployer)
 
   // The layout is absolute: step i runs at nonce startNonce + i (the `anyNonce` steps at the end: that or later).
   const nonceNow = BigInt(await ethers.provider.getTransactionCount(c.deployer))
@@ -411,7 +414,6 @@ async function main() {
       const next = await ethers.provider.getTransactionCount(c.deployer)
       if (BigInt(next) < nonce) fail(`deployer nonce ${next} is behind the plan (${nonce}); an earlier step is missing`)
       if (!pricesChecked) {
-        setupOpen = true
         await checkMarginOracleConfig(ethers.provider, oracleCfg); pricesChecked = true
       }
       const token = oracleCfg.tokens.find((t) => st.key === `marginOracle.setToken(${t.symbol})`)
@@ -475,8 +477,6 @@ async function main() {
   state.converter = c.converter; state.weth9 = c.weth9; state.registry = c.registry; state.revenue = c.revenue
   save()
 
-  setupOpen = false
-
   // ---- read everything back from chain ------------------------------------------------------------
   console.log('\nverifying on-chain state:')
   const ct = async (k: Key) => (await ethers.getContractAt(FQN[k], addr[k])) as any
@@ -516,6 +516,6 @@ async function main() {
 
 main().catch((e) => {
   console.error(`\nABORTED: ${errorText(e)}`)
-  if (setupOpen) console.error('The margin module is deployed, but its oracle is not finished. Do not use or announce the module until this script has been run again and passes.')
+  if (setupOpen()) console.error('The margin module is deployed, but its oracle is not finished. Do not use or announce the module until this script has been run again and passes.')
   process.exitCode = 1
 })

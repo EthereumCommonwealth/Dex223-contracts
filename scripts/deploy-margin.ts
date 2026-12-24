@@ -41,7 +41,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import { mined } from './tx-wait'
 import { declaredPoolHash } from './pool-hash'
-import { MARGIN_FOLLOW_UP, POOL_TWAP_WINDOW, anchoredOracleArgs, assertNoDroppedTokens, checkMarginOracleConfig, errorText, marginOracleChecks, marginOracleConfig, preflightMarginOracle, recordSetToken, setTokenArgs, tokenIsSet, twapSourceArgs } from './margin-oracle'
+import { MARGIN_FOLLOW_UP, POOL_TWAP_WINDOW, anchoredOracleArgs, assertNoDroppedTokens, assertNothingPending, checkMarginOracleConfig, errorText, marginOracleChecks, marginOracleConfig, preflightMarginOracle, recordSetToken, setTokenArgs, tokenIsSet, twapSourceArgs } from './margin-oracle'
 
 const EIP170 = 24576
 const SEPOLIA_RPC = process.env.SEPOLIA_RPC_URL || 'https://ethereum-sepolia-rpc.publicnode.com'
@@ -266,9 +266,10 @@ async function main() {
   if (state.marginFactory && (!eq(state.marginFactory, factory) || !eq(state.marginRouter, router))) fail(`${stateFile} is for factory ${state.marginFactory} and router ${state.marginRouter}; start a new one for ${factory}`)
   const converter = await preflight(factory, router)
   const cfg = marginOracleConfig(chainId)
-  await preflightMarginOracle(ethers.provider, cfg, state.marginFactory !== undefined)
+  await preflightMarginOracle(ethers.provider, cfg, state)
   const s = await signer(DEPLOYER[id], rehearsal)
   const from: string = await s.getAddress()
+  await assertNothingPending(ethers.provider, from)
 
   const oracle = () => ethers.getContractAt(FQN.marginOracle, state.marginOracle, s) as Promise<any>
   const steps: Step[] = [{ kind: 'deploy', key: 'poolOracle', args: () => [factory, POOL_TWAP_WINDOW] }]

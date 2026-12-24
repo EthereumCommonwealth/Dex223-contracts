@@ -94,8 +94,10 @@ const UNI_POOL_ABI = [
   'function observe(uint32[]) view returns (int56[], uint160[])',
 ]
 
-/// Reads every source before anything is sent, and refuses what AnchoredOracle would refuse later or cannot see.
-export async function checkMarginOracleConfig(provider: ethers.Provider, c: MarginOracleConfig): Promise<void> {
+/// Reads every source. Throws on settings that are wrong, and returns what is only off at the moment (a stale answer,
+/// a price gap, thin liquidity).
+async function readSources(provider: ethers.Provider, c: MarginOracleConfig): Promise<string[]> {
+  const off: string[] = []
   const now = (await provider.getBlock('latest'))!.timestamp
   const prices: Record<string, number> = {}
   for (const t of c.tokens) {
@@ -109,8 +111,8 @@ export async function checkMarginOracleConfig(provider: ethers.Provider, c: Marg
     if (name !== t.feedName) fail(`${t.symbol}: feed ${t.feed} is '${name}', expected '${t.feedName}'`)
     const [, answer, , updatedAt] = await f.latestRoundData()
     const age = now - Number(updatedAt)
-    if (answer <= 0n) fail(`${t.symbol}: the feed answers ${answer}`)
-    if (age > t.feedMaxAge) fail(`${t.symbol}: the feed's answer is ${age} s old, over the limit of ${t.feedMaxAge} s`)
+    if (answer <= 0n) { off.push(`${t.symbol}: the feed answers ${answer}`); continue }
+    if (age > t.feedMaxAge) off.push(`${t.symbol}: the feed's answer is ${age} s old, over the limit of ${t.feedMaxAge} s`)
     const aggregator = new ethers.Contract(await f.aggregator(), AGGREGATOR_ABI, provider)
     const min: bigint = await aggregator.minAnswer()
     const max: bigint = await aggregator.maxAnswer()
@@ -120,7 +122,7 @@ export async function checkMarginOracleConfig(provider: ethers.Provider, c: Marg
   }
 
   const w = c.twapSource
-  if (!w) return
+  if (!w) return off
   const pool = new ethers.Contract(w.pool, UNI_POOL_ABI, provider)
   const t0: string = await pool.token0()
   const t1: string = await pool.token1()
@@ -128,26 +130,41 @@ export async function checkMarginOracleConfig(provider: ethers.Provider, c: Marg
   if (!eq(t0, w.token) && !eq(t1, w.token)) fail(`the second source's pool ${w.pool} does not hold ${priced.symbol}`)
   const other = eq(t0, w.token) ? t1 : t0
   const stable = c.tokens.find((t) => eq(t.token, other)) ?? fail(`the second source's pool ${w.pool} is against ${other}, which has no feed here`)
-  if (Math.abs(prices[stable.symbol] - 1) > 0.02) fail(`${stable.symbol} is at $${prices[stable.symbol]}, so it cannot stand for a dollar in the second source`)
+  if (prices[stable.symbol] === undefined || prices[priced.symbol] === undefined) return off
+  if (Math.abs(prices[stable.symbol] - 1) > 0.02) off.push(`${stable.symbol} is at $${prices[stable.symbol]}, so it cannot stand for a dollar in the second source`)
   const [ticks, secondsPerLiquidity]: [bigint[], bigint[]] = await pool.observe([w.window, 0])
   const tick = Number(ticks[1] - ticks[0]) / w.window
   const liquidity = (BigInt(w.window) << 128n) / (secondsPerLiquidity[1] - secondsPerLiquidity[0])
-  if (liquidity < w.minLiquidity) fail(`the second source's pool held ${liquidity} liquidity, under the floor of ${w.minLiquidity}`)
+  if (liquidity < w.minLiquidity) off.push(`the second source's pool held ${liquidity} liquidity, under the floor of ${w.minLiquidity}`)
   const price = 1.0001 ** (eq(t0, w.token) ? tick : -tick) * 10 ** (priced.decimals - stable.decimals)
   const gapBps = (Math.abs(price - prices[priced.symbol]) / prices[priced.symbol]) * 10000
   const limit = priced.second!.maxDeviationBps
-  if (gapBps > limit) fail(`${priced.symbol}: the second source reads $${price}, ${gapBps.toFixed(0)} bps from the feed, over ${limit}`)
+  if (gapBps > limit) off.push(`${priced.symbol}: the second source reads $${price}, ${gapBps.toFixed(0)} bps from the feed, over ${limit}`)
   console.log(`second     ${priced.symbol.padEnd(6)} $${price.toFixed(2)}  ${gapBps.toFixed(0)} bps from the feed, limit ${limit}; liquidity ${liquidity}, floor ${w.minLiquidity}`)
+  return off
 }
 
-/// The live check, for a script that can be resumed. A fresh run stops on any problem. A resumed one only warns:
-/// a price that is off for an hour must not block the steps that do not use prices. The scripts check again, as a
-/// hard stop, before the first setToken they send.
-export async function preflightMarginOracle(provider: ethers.Provider, c: MarginOracleConfig, resumed: boolean): Promise<void> {
-  try { await checkMarginOracleConfig(provider, c) } catch (e: any) {
-    if (!resumed) throw e
-    console.log(`WARN       ${errorText(e)}. Tokens are not set on the oracle until this passes`)
-  }
+/// Refuses what AnchoredOracle would refuse later or cannot see.
+export async function checkMarginOracleConfig(provider: ethers.Provider, c: MarginOracleConfig): Promise<void> {
+  const off = await readSources(provider, c)
+  if (off.length) fail(off.join('; '))
+}
+
+/// The same check at the start of a script that can be resumed. Once steps are on chain (`state` has a `done:` entry),
+/// a price that is off only warns: it must not block the steps that do not use prices. Wrong settings always stop.
+/// The scripts check again, as a hard stop, before the first setToken they send.
+export async function preflightMarginOracle(provider: ethers.Provider, c: MarginOracleConfig, state: Record<string, string>): Promise<void> {
+  const off = await readSources(provider, c)
+  if (!off.length) return
+  if (!Object.keys(state).some((k) => k.startsWith('done:'))) fail(off.join('; '))
+  console.log(`WARN       ${off.join('; ')}. Tokens are not set on the oracle until this passes`)
+}
+
+/// A transaction an earlier run left in the mempool could still change what this run is about to read.
+export async function assertNothingPending(provider: ethers.Provider, from: string): Promise<void> {
+  const mined = await provider.getTransactionCount(from)
+  const pending = await provider.getTransactionCount(from, 'pending')
+  if (pending > mined) fail(`${from} has ${pending - mined} transaction(s) still pending. Run again once they are mined`)
 }
 
 const SENT = 'sent:marginOracle.setToken('

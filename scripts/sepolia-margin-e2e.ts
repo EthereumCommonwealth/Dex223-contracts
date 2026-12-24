@@ -15,7 +15,7 @@
  *   NFPM                 position manager for the factory the module is bound to
  *   SELF_LIQUIDATE=1     liquidate from this key instead of waiting for the bot
  *   WAIT_BOT_MINUTES     how long to wait for the bot before giving up (default 15)
- *   STATE_FILE           default .sepolia-margin-e2e-state.json; delete a `done:` key to redo a step
+ *   STATE_FILE           default .sepolia-margin-e2e-state.json (on anvil -state-rehearsal.json); delete a `done:` key to redo a step
  *   DEPLOY_STATE_FILE    where deploy-margin.ts recorded marginOracle/marginModule (default deployments/<network>-margin.json, on anvil <network>-margin-rehearsal.json)
  *
  * Steps are idempotent and recorded, so the script can be re-run after the TWAP window has elapsed
@@ -31,7 +31,7 @@ function predictTokenListsID(tokens: string[], isContract: boolean): string {
 }
 
 
-const STATE = process.env.STATE_FILE || path.join(process.cwd(), '.sepolia-margin-e2e-state.json')
+let STATE = '' // set in main(): a rehearsal keeps its own file
 const DEFAULTS: Record<string, { nfpm: string; tokenA: string; tokenB: string }> = {
   sepolia: {
     nfpm: '0x461AFb20bB4b8f330608Ea582E13B1a6A749A4D0', // sepolia-v6
@@ -50,7 +50,7 @@ const DAY = 24 * 60 * 60
 
 type State = Record<string, string>
 const load = (): State => (fs.existsSync(STATE) ? JSON.parse(fs.readFileSync(STATE, 'utf8')) : {})
-let state = load()
+let state: State = {}
 const save = () => fs.writeFileSync(STATE, JSON.stringify(state, null, 2))
 const fail = (msg: string): never => { throw new Error(msg) }
 const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
@@ -81,6 +81,8 @@ async function send(label: string, p: Promise<any>) {
 async function main() {
   if (network.name !== 'sepolia') fail(`this scenario is for --network sepolia (or a local fork exposed as sepolia), not '${network.name}'`)
   try { anvil = /anvil/i.test(await ethers.provider.send('web3_clientVersion', [])) } catch { anvil = false }
+  STATE = process.env.STATE_FILE || path.join(process.cwd(), `.sepolia-margin-e2e-state${anvil ? '-rehearsal' : ''}.json`)
+  state = load()
   // hardhat-ethers sends the bare estimate as the limit. A mint has 0.4% to spare there and fails now and then.
   const estimate = ethers.provider.estimateGas.bind(ethers.provider)
   ;(ethers.provider as any).estimateGas = async (tx: any) => ((await estimate(tx)) * 120n) / 100n
@@ -129,7 +131,7 @@ async function main() {
   console.log(`tokenB     ${tokenB}  balance ${units(balB)}  (collateral)`)
   if (balA < LIQUIDITY + ORDER_DEPOSIT || balB < LIQUIDITY + COLLATERAL) fail('not enough test tokens for the scenario')
   // Progress only counts for the module and pair it was made with.
-  const subject = [dep.marginModule, tokenA, tokenB].join(' ').toLowerCase()
+  const subject = [anvil ? 'rehearsal' : 'live', dep.marginModule, tokenA, tokenB].join(' ').toLowerCase()
   if (Object.keys(state).length && state.subject !== subject) fail(`${STATE} belongs to another module or token pair: move it away, or set STATE_FILE`)
   state.subject = subject; save()
   // This scenario seeds its pool at 1:1, so the two feeds have to agree with that (two dollar tokens, for example).
@@ -190,8 +192,8 @@ async function main() {
   if (!(await oracle.poolCanServeWindow(state.pool))) fail('pool still cannot serve the TWAP window; check observations')
   console.log(`  ok    oracle can price ${state.pool}; quote 1 collateral -> ${units(await oracle.getAmountOut(tokenA, tokenB, COLLATERAL))} base`)
 
-  // The module asks for the strict price: feeds fresh, and this pool within the limit of them.
-  try { await anchored.getAmountOut(tokenA, tokenB, COLLATERAL) } catch (e: any) { fail(`the margin oracle refuses a price for this pair (${e.reason ?? e.shortMessage}), so a loan would fail`) }
+  // A loan needs the strict price: feeds fresh, and this pool within the limit of them. Liquidating does not.
+  if (!state['done:takeLoan']) try { await anchored.getAmountOut(tokenA, tokenB, COLLATERAL) } catch (e: any) { fail(`the margin oracle refuses a price for this pair (${e.reason ?? e.shortMessage}), so a loan would fail`) }
 
   // 5. Whitelist, order, deposit.
   const list = [tokenA, tokenB]
