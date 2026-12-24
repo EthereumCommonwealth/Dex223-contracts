@@ -8,6 +8,7 @@ import { encodePriceSqrt, expandTo18Decimals, FeeAmount, getMaxTick, getMinTick,
 const E18 = 10n ** 18n
 const HOUR = 3600
 const GRACE = 1800
+const BLIND = 6 * HOUR
 const usd8 = (n: number) => BigInt(Math.round(n * 100)) * 10n ** 6n
 const usd18 = (n: number) => BigInt(Math.round(n * 100)) * 10n ** 16n
 const Status = { Ok: 0n, NoFeed: 1n, FeedDown: 2n, SecondDown: 3n, SecondDisagrees: 4n, PoolDown: 5n, PoolDisagrees: 6n }
@@ -315,7 +316,7 @@ describe('AnchoredOracle', () => {
       const fake = await deploy('MockUsdFeed', 8, usd8(1))
       await ethFeed.setBroken(true)
       await ethSecond.setBroken(true)
-      await pokeFor(oracle, weth, GRACE)
+      await pokeFor(oracle, weth, BLIND)
       await ethFeed.setBroken(false)
       await ethFeed.set(usd8(1500))
       await expect(oracle.setToken(weth, 18, fake.target, HOUR, ethers.ZeroAddress, 0, 0)).to.emit(oracle, 'ChangeQueued')
@@ -336,12 +337,12 @@ describe('AnchoredOracle', () => {
       await ethSecond.setBroken(true)
       await expect(replace()).to.be.revertedWith('AO: change waiting')
       // A second source that comes back for one poke starts its count over.
-      await pokeFor(oracle, weth, GRACE - 600)
+      await pokeFor(oracle, weth, BLIND - 600)
       await ethSecond.setBroken(false)
       await ethSecond.set(usd18(1500))
       await oracle.poke(weth)
       await ethSecond.setBroken(true)
-      await pokeFor(oracle, weth, GRACE - 600)
+      await pokeFor(oracle, weth, BLIND - 600)
       await expect(replace()).to.be.revertedWith('AO: change waiting')
       await pokeFor(oracle, weth, 600)
       await next.set(usd8(1400))
@@ -356,10 +357,19 @@ describe('AnchoredOracle', () => {
       await setCode(ethSecond.target, '0x00')
       await setCode(ethFeed.target, '0x00')
       expect(await oracle.status(usdc, weth)).to.eq(Status.FeedDown)
-      await pokeFor(oracle, weth, GRACE)
+      await pokeFor(oracle, weth, BLIND)
+      await next.set(usd8(1500))
       await expect(oracle.getLiquidationAmountOut(usdc, weth, E18)).to.be.revertedWith('AO: no working source')
       await expect(oracle.setToken(weth, 18, next.target, HOUR, ethers.ZeroAddress, 0, 0)).to.emit(oracle, 'TokenSet')
       expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.eq(1500n * 10n ** 6n)
+    })
+
+    it('refuses a poke without the gas to read the sources', async () => {
+      const { oracle, weth, ethFeed } = await loadFixture(fx)
+      await ethFeed.setBroken(true)
+      await expect(oracle.poke(weth, { gasLimit: 250_000 })).to.be.revertedWith('AO: low gas')
+      await oracle.poke(weth)
+      expect((await oracle.incidents(weth)).blindSince).to.eq(0n)
     })
 
     it('applying one change voids the others queued for that token', async () => {
@@ -434,7 +444,9 @@ describe('AnchoredOracle', () => {
       await expect(oracle.setMaxPoolDeviation(2000)).to.be.revertedWith('AO: change waiting')
       await time.increase(2 * 86_400)
       await expect(oracle.setMaxPoolDeviation(300)).to.emit(oracle, 'MaxPoolDeviationSet').withArgs(300)
-      // The lower limit voided the higher one that was ready.
+      // Back up to the limit approved before, at once; nothing above it.
+      await expect(oracle.setMaxPoolDeviation(400)).to.emit(oracle, 'MaxPoolDeviationSet').withArgs(400)
+      // Applying a limit voided the higher one that was ready.
       await expect(oracle.setMaxPoolDeviation(2000)).to.emit(oracle, 'ChangeQueued')
       await time.increase(2 * 86_400)
       await expect(oracle.setMaxPoolDeviation(2000)).to.emit(oracle, 'MaxPoolDeviationSet').withArgs(2000)

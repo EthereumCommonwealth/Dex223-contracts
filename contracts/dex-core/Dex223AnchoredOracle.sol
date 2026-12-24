@@ -77,6 +77,12 @@ contract AnchoredOracle {
     uint256 public constant INCIDENT_GAP = 15 minutes;
     /// @notice Wait before a change that open positions rely on. See setToken and setMaxPoolDeviation.
     uint256 public constant CHANGE_DELAY = 2 days;
+    /// @notice How long both sources of a token must have been down before setToken skips the wait. Longer than
+    ///         a TWAP window, so that one push of the second source's pool cannot make it look down for all of it.
+    uint256 public constant BLIND_DELAY = 6 hours;
+    /// @dev Gas for reading one source. A call that cannot give this much is refused, so that nobody can make a
+    ///      working source look down by running it out of gas.
+    uint256 private constant SOURCE_GAS = 300000;
     /// @notice A change not carried out this long after its delay has to be queued again.
     uint256 public constant CHANGE_WINDOW = 7 days;
 
@@ -87,6 +93,8 @@ contract AnchoredOracle {
 
     /// @notice Largest accepted gap between a pair's outside price and Dex223's own pool TWAP.
     uint16 public maxPoolDeviationBps;
+    /// @notice The last limit set during setup or after the wait. Going back up to it needs no new wait.
+    uint16 public approvedPoolDeviationBps;
 
     mapping(address => TokenConfig) public tokens;
     mapping(address => Incident) public incidents;
@@ -125,6 +133,7 @@ contract AnchoredOracle {
         converter = ITokenStandardConverter(_converter);
         liquidationGrace = _liquidationGrace;
         _setMaxPoolDeviation(_maxPoolDeviationBps);
+        approvedPoolDeviationBps = _maxPoolDeviationBps;
         owner = msg.sender;
         emit OwnershipTransferred(address(0), msg.sender);
     }
@@ -145,11 +154,15 @@ contract AnchoredOracle {
     }
 
     /// @notice After finishSetup a higher limit is queued and delayed like a token change. A lower one is
-    ///         immediate: it can only refuse more, and is the quick answer to a pool being pushed.
+    ///         immediate: it can only refuse more, and is the quick answer to a pool being pushed. So is going
+    ///         back up to the last approved limit, so a mistake or a short tightening can be undone.
     function setMaxPoolDeviation(uint16 bps) external onlyOwner {
         require(bps > 0 && bps <= MAX_DEVIATION_BPS, "AO: bad deviation");
-        if (setupFinished && bps > maxPoolDeviationBps) {
+        if (!setupFinished) {
+            approvedPoolDeviationBps = bps;
+        } else if (bps > approvedPoolDeviationBps) {
             if (!_changeReady(address(0), keccak256(abi.encode("maxPoolDeviation", bps)))) return;
+            approvedPoolDeviationBps = bps;
         }
         changeCount[address(0)]++;
         _setMaxPoolDeviation(bps);
@@ -366,14 +379,15 @@ contract AnchoredOracle {
     }
 
     /// @dev True when nothing can value the positions in `token`: its feed and its second source (if any) are
-    ///      down now, and every poke for the grace period saw both down. While the second source works,
+    ///      down now, and every poke for the grace period (BLIND_DELAY with a second source) saw both down. While the second source works,
     ///      liquidations do too, and a new feed waits even if it agrees with that source: a feed that agrees now
     ///      can report anything a block later. Never for a change of decimals, which no outage explains.
     function _stuck(address token, uint8 tokenDecimals) internal view returns (bool) {
         TokenConfig memory c = tokens[token];
         if (c.feed == address(0) || c.tokenDecimals != tokenDecimals) return false;
         Incident memory i = incidents[token];
-        return _heldFor(i.blindSince, i.lastSeen) && _feedPrice(c) == 0 && _secondPrice(c) == 0;
+        uint256 wait = c.second == address(0) || liquidationGrace > BLIND_DELAY ? liquidationGrace : BLIND_DELAY;
+        return _heldFor(i.blindSince, i.lastSeen, wait) && _feedPrice(c) == 0 && _secondPrice(c) == 0;
     }
 
     /// @dev A token that reports its decimals must report these. Liquidation values have no other check on them.
@@ -382,10 +396,16 @@ contract AnchoredOracle {
         if (ok && data.length == 32) require(abi.decode(data, (uint256)) == tokenDecimals, "AO: bad decimals");
     }
 
+    function _read(address source, bytes memory call) internal view returns (bool, bytes memory) {
+        // A call passes on at most 63/64 of the gas that is left.
+        require(gasleft() > SOURCE_GAS * 64 / 63 + 10000, "AO: low gas");
+        return source.staticcall{gas: SOURCE_GAS}(call);
+    }
+
     /// @dev Both prices are read with a plain call: in this Solidity version try/catch still reverts when the
     ///      source has no code or returns too little data, and a source that does that is simply down.
     function _feedPrice(TokenConfig memory c) internal view returns (uint256) {
-        (bool ok, bytes memory data) = c.feed.staticcall(abi.encodeWithSelector(IAggregatorV3.latestRoundData.selector));
+        (bool ok, bytes memory data) = _read(c.feed, abi.encodeWithSelector(IAggregatorV3.latestRoundData.selector));
         if (!ok || data.length < 160) return 0;
         (, int256 answer, , uint256 updatedAt, ) = abi.decode(data, (uint256, int256, uint256, uint256, uint256));
         if (answer <= 0 || !_fresh(updatedAt, c.feedMaxAge)) return 0;
@@ -398,7 +418,7 @@ contract AnchoredOracle {
     /// @dev Zero as well when no second source is configured.
     function _secondPrice(TokenConfig memory c) internal view returns (uint256) {
         if (c.second == address(0)) return 0;
-        (bool ok, bytes memory data) = c.second.staticcall(abi.encodeWithSelector(IUsdPriceSource.priceUsd.selector, c.token));
+        (bool ok, bytes memory data) = _read(c.second, abi.encodeWithSelector(IUsdPriceSource.priceUsd.selector, c.token));
         if (!ok || data.length < 64) return 0;
         (uint256 price, uint256 updatedAt) = abi.decode(data, (uint256, uint256));
         return price > MAX_PRICE_E18 || !_fresh(updatedAt, c.secondMaxAge) ? 0 : price;
@@ -426,11 +446,11 @@ contract AnchoredOracle {
 
     function _graceOver(address token20) internal view returns (bool) {
         Incident memory i = incidents[token20];
-        return _heldFor(i.since, i.lastSeen);
+        return _heldFor(i.since, i.lastSeen, liquidationGrace);
     }
 
-    function _heldFor(uint256 since, uint256 lastSeen) internal view returns (bool) {
-        return since != 0 && block.timestamp - lastSeen <= INCIDENT_GAP && block.timestamp - since >= liquidationGrace;
+    function _heldFor(uint256 since, uint256 lastSeen, uint256 wait) internal view returns (bool) {
+        return since != 0 && block.timestamp - lastSeen <= INCIDENT_GAP && block.timestamp - since >= wait;
     }
 
     function _pair(address buy, address sell) internal view returns (address buy20, address sell20) {
