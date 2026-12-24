@@ -16,7 +16,7 @@
  *   SELF_LIQUIDATE=1     liquidate from this key instead of waiting for the bot
  *   WAIT_BOT_MINUTES     how long to wait for the bot before giving up (default 15)
  *   STATE_FILE           default .sepolia-margin-e2e-state.json; delete a `done:` key to redo a step
- *   DEPLOY_STATE_FILE    where deploy-margin.ts recorded marginOracle/marginModule (default deployments/<network>.json)
+ *   DEPLOY_STATE_FILE    where deploy-margin.ts recorded marginOracle/marginModule (default deployments/<network>-margin.json)
  *
  * Steps are idempotent and recorded, so the script can be re-run after the TWAP window has elapsed
  * (it exits early, with the remaining wait, when the pool cannot serve the window yet).
@@ -31,7 +31,7 @@ function predictTokenListsID(tokens: string[], isContract: boolean): string {
 }
 
 
-const DEPLOY_STATE = process.env.DEPLOY_STATE_FILE || path.join(process.cwd(), 'deployments', `${network.name}.json`)
+const DEPLOY_STATE = process.env.DEPLOY_STATE_FILE || path.join(process.cwd(), 'deployments', `${network.name}-margin.json`)
 const STATE = process.env.STATE_FILE || path.join(process.cwd(), '.sepolia-margin-e2e-state.json')
 const DEFAULTS: Record<string, { nfpm: string; tokenA: string; tokenB: string }> = {
   sepolia: {
@@ -105,7 +105,10 @@ async function main() {
   const B = new ethers.Contract(tokenB, erc20Abi, s)
   const factory: any = await ethers.getContractAt('contracts/dex-core/Dex223Factory.sol:Dex223Factory', dep.marginFactory, s)
   const nfpm: any = await ethers.getContractAt('contracts/dex-periphery/NonfungiblePositionManager.sol:DexaransNonfungiblePositionManager', nfpmAddr, s)
-  const oracle: any = await ethers.getContractAt('contracts/dex-core/Dex223Oracle.sol:Oracle', dep.marginOracle, s)
+  // The module's oracle is AnchoredOracle, which only prices tokens with a feed; the pool part is a separate contract.
+  if (!dep.poolOracle) fail(`${DEPLOY_STATE} has no poolOracle: it is from before AnchoredOracle, run scripts/deploy-margin.ts`)
+  const oracle: any = await ethers.getContractAt('contracts/dex-core/Dex223Oracle.sol:Oracle', dep.poolOracle, s)
+  const anchored: any = await ethers.getContractAt('contracts/dex-core/Dex223AnchoredOracle.sol:AnchoredOracle', dep.marginOracle, s)
   const mm: any = await ethers.getContractAt('contracts/dex-core/Dex223MarginModule.sol:MarginModule', dep.marginModule, s)
   // A module from before the terms check has no orderTerms: stop before anything is sent.
   if (!(await mm.orderTerms(0).then(() => true, () => false))) fail(`module ${mm.target} has no orderTerms: it is older than this script`)
@@ -120,6 +123,10 @@ async function main() {
   console.log(`tokenA     ${tokenA}  balance ${ethers.formatEther(balA)}  (base asset)`)
   console.log(`tokenB     ${tokenB}  balance ${ethers.formatEther(balB)}  (collateral)`)
   if (balA < LIQUIDITY + ORDER_DEPOSIT || balB < LIQUIDITY + COLLATERAL) fail('not enough test tokens for the scenario')
+  // This scenario seeds its pool at 1:1, so the two feeds have to agree with that (two dollar tokens, for example).
+  for (const t of [tokenA, tokenB]) {
+    if ((await anchored.tokens(t)).feed === ethers.ZeroAddress) fail(`${t} has no price feed in the margin oracle: set TOKEN_A and TOKEN_B to tokens listed in scripts/margin-oracle.ts`)
+  }
   const twap = Number(await oracle.twapWindow())
 
   console.log('\nsteps:')

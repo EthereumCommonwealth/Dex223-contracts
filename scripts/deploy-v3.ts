@@ -14,6 +14,10 @@
  *   - bounty #70   position manager renders tokenURI through a fixed NonfungibleTokenPositionDescriptor: the
  *                  NFTDescriptor library and the descriptor linked to it are deployed just before the position
  *                  manager, which takes the descriptor as its third constructor argument.
+ *   - #226 / #228  margin module on AnchoredOracle: Chainlink prices, checked against a second source and
+ *                  Dex223's own pool. The pool oracle, the second source (mainnet) and the anchored oracle are
+ *                  deployed, its tokens set and its setup closed, all before the module. Settings and feeds:
+ *                  scripts/margin-oracle.ts.
  * The pool hash changes, so the factory and every contract that derives or trusts pool addresses is new:
  * validator, factory, router, position manager, quoter, both autolistings, margin oracle and module, and the
  * protocol fee collector, which becomes the factory owner. Converter, WETH9, registry and RevenueV2 are reused;
@@ -25,39 +29,42 @@
  * Mainnet layout. The deployer 0x9467 is also used on Sepolia (nonce 172 there), and a CREATE address depends
  * only on deployer and nonce, so a mainnet contract must not land on an address that holds a different
  * contract on Sepolia. Checked 2026-10-30: nonces 60-65 hold code on Sepolia (they carry zero-value burns);
- * 66-95 are permanently empty there (nonce already spent, no code), so the contracts go at 66-82 (66-67: pool and quote
+ * 66-95 are permanently empty there (nonce already spent, no code), so the contracts go at 66-88 (66-67: pool and quote
  * libraries, not reused because #195 and #142 changed them; 72-73: NFTDescriptor and the position descriptor,
- * bounty #70). Each added step moves every later pin, so the table is recomputed whenever the plan changes.
- * Sepolia uses its own deployer 0x1b30 (mainnet nonce 0). v4 went out at nonces 68-82 and v5 at 130-145; the
- * deployer's next free nonce was 161 on 2026-11-07, so this plan starts there. Re-check before a Sepolia run: the
- * script refuses any other nonce, and if 0x1b30 has been used since, re-pin startNonce and the table.
+ * bounty #70; 79-86: the margin oracles, their setup and the module). Each added step moves every later pin, so
+ * the table is recomputed whenever the plan changes.
+ * Sepolia uses its own deployer 0x1b30 (mainnet nonce 0). v4 went out at nonces 68-82, v5 at 130-145 and v6 at
+ * 161-179; the deployer's next free nonce was 266 on 2026-12-24, so v7 starts there. Re-check before a Sepolia
+ * run: the script refuses any other nonce, and if 0x1b30 has been used since, re-pin startNonce and the table.
  *
  * ALWAYS rehearse first, with this exact script, on a local anvil fork. Rehearsal impersonates the deployer,
  * so no key is used:
  *
  *   ~/.foundry/bin/anvil --fork-url <sepolia RPC> --chain-id 11155111 --port 8546
- *   rm -f deployments/sepolia-v6.json
+ *   rm -f deployments/sepolia-v7.json
  *   SEPOLIA_RPC_URL=http://127.0.0.1:8546 npx hardhat run scripts/deploy-v3.ts --network sepolia
  *
  *   ~/.foundry/bin/anvil --fork-url <mainnet RPC> --chain-id 1 --port 8546
  *   rm -f deployments/fork-v3.json
  *   npx hardhat run scripts/deploy-v3.ts --network fork
  *
- * Rehearsals write their state to deployments/<network>-v3.json (sepolia: -v6); delete it before a live run.
+ * Rehearsals write their state to deployments/<network>-v3.json (sepolia: -v7); delete it before a live run.
  *
  * Live (irreversible; the deployer's PRIVATE_KEY in the environment):
  *
- *   CONFIRM_DEPLOY=dex223-v6-sepolia npx hardhat run scripts/deploy-v3.ts --network sepolia
+ *   CONFIRM_DEPLOY=dex223-v7-sepolia npx hardhat run scripts/deploy-v3.ts --network sepolia
  *   CONFIRM_DEPLOY=dex223-v3-mainnet MAX_GWEI=2 npx hardhat run scripts/deploy-v3.ts --network mainnet
  *
  * Not done here: moving the fee collector to the multisig (collector.transferOwnership(safe), then the Safe
- * calls acceptOwnership). Until then the collector, and so the factory, is owned by the deployer.
+ * calls acceptOwnership). Until then the collector, and so the factory, is owned by the deployer. The same goes for
+ * the margin oracle; the script ends with a list of what is left for margin trading (MARGIN_FOLLOW_UP).
  */
 import { ethers, network, artifacts } from 'hardhat'
 import * as fs from 'fs'
 import * as path from 'path'
 import { assertPoolHash } from './pool-hash'
 import { mined as minedOn } from './tx-wait'
+import { MARGIN_FOLLOW_UP, POOL_TWAP_WINDOW, anchoredOracleArgs, checkMarginOracleConfig, marginOracleChecks, marginOracleConfig, setTokenArgs, tokenIsSet, twapSourceArgs } from './margin-oracle'
 import { NFT_DESCRIPTOR_LIB_FQN, POSITION_DESCRIPTOR_FQN, descriptorLibraries, nativeCurrencyLabel } from './position-descriptor'
 
 const FQN = {
@@ -72,7 +79,9 @@ const FQN = {
   quoter: 'contracts/dex-periphery/lens/Quoter223.sol:ERC223Quoter',
   coreAutolisting: 'contracts/dex-core/Autolisting.sol:Dex223CoreAutoListing',
   freeAutolisting: 'contracts/dex-core/Autolisting.sol:Dex223AutoListing',
-  marginOracle: 'contracts/dex-core/Dex223Oracle.sol:Oracle',
+  poolOracle: 'contracts/dex-core/Dex223Oracle.sol:Oracle',
+  twapSource: 'contracts/dex-core/UniswapV3TwapSource.sol:UniswapV3TwapSource', // only where margin-oracle.ts sets one
+  marginOracle: 'contracts/dex-core/Dex223AnchoredOracle.sol:AnchoredOracle',
   marginModule: 'contracts/dex-core/Dex223MarginModule.sol:MarginModule',
   feeCollector: 'contracts/dex-periphery/ProtocolFeeCollector.sol:ProtocolFeeCollector',
 }
@@ -83,7 +92,6 @@ const QUOTE_LIB_FQN = 'contracts/dex-core/Dex223QuoteLib.sol:Dex223QuoteLib'
 
 const FEE_TIERS: [number, number][] = [[500, 10], [3000, 60], [10000, 200]]
 const EIP170 = 24576
-const TWAP_WINDOW = 1800
 const FEE_PROTOCOL = 4 // 1/4 of swap fees to the protocol, as on the v1 collector
 
 type Chain = {
@@ -133,26 +141,28 @@ const MAINNET: Chain = {
     quoter: '0x55eE7abbd68d8eBB62dA5bC9BE08E1b0F109868f', //          nonce 75
     coreAutolisting: '0x6Ddd6640864171894D20D77e4Aa8b430724331F4', // nonce 76
     freeAutolisting: '0x7e13B5BD1Ed486e6457bF347d69956D0836E3397', // nonce 77 (78: setPaymentPrice)
-    marginOracle: '0x46726544a9cb1FE30031991F0537d859238E9E35', //    nonce 79
-    marginModule: '0xeb51B5B4A44029D24dDeebDf921a06Acde176C01', //    nonce 80
-    feeCollector: '0x458979c2Ccd9E9aCf78b3cfBd2658d92176798fd', //    nonce 81 (82: factory.setOwner)
+    poolOracle: '0x46726544a9cb1FE30031991F0537d859238E9E35', //      nonce 79
+    twapSource: '0xeb51B5B4A44029D24dDeebDf921a06Acde176C01', //      nonce 80
+    marginOracle: '0x458979c2Ccd9E9aCf78b3cfBd2658d92176798fd', //    nonce 81 (82-84: setToken, 85: finishSetup)
+    marginModule: '0x3317d61F136DBa04faF8DF304E07554ab08dCB0c', //    nonce 86
+    feeCollector: '0x772795945F11a0b0D00dF596d1a67DE447916227', //    nonce 87 (88: factory.setOwner)
   },
 }
 
 const SEPOLIA: Chain = {
   chainId: 11155111n,
-  confirm: 'dex223-v6-sepolia',
-  stateName: 'v6',
+  confirm: 'dex223-v7-sepolia',
+  stateName: 'v7',
   deployer: '0x1b305f986F8015DB6B42fFb4D231C77B3d5Af982',
-  startNonce: 161n,
+  startNonce: 266n,
   burns: 0,
   converter: '0x5847f5C0E09182d9e75fE8B1617786F62fee0D9F',
   weth9: '0xb16F35c0Ae2912430DAc15764477E179D9B9EbEa',
   nativeSymbol: 'ETH',
   registry: '0x6ee7518400c14e8046252E3cC1670FC8093e618F',
   revenue: '0xC107239bfe75382112034a269386Ef608aA80EC1',
-  // poolLib 0x1178 (v4/v5) predates #195, so a new one is deployed first (nonce 161).
-  // quoteLib 0x9EE7 (v4) predates #142, so a new one is deployed second (nonce 162).
+  // poolLib 0x1178 (v4/v5) predates #195, so a new one is deployed first (nonce 266).
+  // quoteLib 0x9EE7 (v4) predates #142, so a new one is deployed second (nonce 267).
   // Same prices as the v3 core autolisting: 100 wei of ETH, 1 RED, 14.5 TOT1.
   corePrices: [
     [ethers.ZeroAddress, 100n],
@@ -160,22 +170,22 @@ const SEPOLIA: Chain = {
     ['0x51a3F4b5fFA9125Da78b55ed201eFD92401604fa', 145n * 10n ** 17n],
   ],
   expected: {
-    // v4 went out at nonces 68-82 and v5 (deployments/sepolia-v5.json) at 130-145 from this deployer;
-    // 161 was its next free nonce on 2026-11-07.
-    poolLib: '0xfd70753f025D15061579B19cfffcD7313c22e894', //         nonce 161
-    quoteLib: '0x3F0D011D1Aa6237b344DC11f9cD20228f44B99BB', //        nonce 162
-    validator: '0xb277eA2AbE831Db79c51c404f67B540eC94e4d01', //       nonce 163
-    factory: '0xbdC7986B4C46F3629948f78a8F9942A88c111A86', //         nonce 164 (165: factory.set)
-    router: '0x6812B2784111B8b674773CC0F32b8a480563E71b', //          nonce 166
-    nftDescriptorLib: '0xc9655c833b9e32FC03ae2FDe5D8Ff14a537c8f97', // nonce 167 (bounty #70)
-    positionDescriptor: '0xc70bC334De71D389cabA9CA8C3E6cBCF1FaAEB25', // nonce 168
-    positionManager: '0x461AFb20bB4b8f330608Ea582E13B1a6A749A4D0', // nonce 169
-    quoter: '0x5c2eEB7D37DF54463BFDd61645FbC9E402d4319d', //          nonce 170
-    coreAutolisting: '0x6BB287ab1a02Aa8Bb43Ed98D3Bb1DE824E062b35', // nonce 171
-    freeAutolisting: '0xD46566B0682dccD55BBfCAF45C848086143F5a14', // nonce 172 (173-175: setPaymentPrice)
-    marginOracle: '0x4859265CDBf63767569A76ab3FE22050008e4354', //    nonce 176
-    marginModule: '0x05860334EAC4915fa678FCFa3e012d8c79641D18', //    nonce 177
-    feeCollector: '0x44f9b4Dfa9AAF2F94C373b4B1d8fb356937b5C90', //    nonce 178 (179: factory.setOwner)
+    // v6 (deployments/sepolia-v6.json) went out at 161-179; 266 was the next free nonce on 2026-12-24.
+    poolLib: '0x1AAf97c7559F7731e08225Dc27A121634f88631A', //         nonce 266
+    quoteLib: '0xe8eA2aA5e19e3E919e9019a512DB0A7F1848EfB1', //        nonce 267
+    validator: '0xe31c07EACE0B7Ef4ba94C63922F7D79C208B5B8C', //       nonce 268
+    factory: '0x93D9a819F057033F356876DdE1591162ff2eBAEa', //         nonce 269 (270: factory.set)
+    router: '0x6d85eB1d3Dac476cBB93490a7AC0eD796968b7a3', //          nonce 271
+    nftDescriptorLib: '0xFE458d2cf4d785b7F9282AD92442326cbaCFCe48', // nonce 272 (bounty #70)
+    positionDescriptor: '0x6cbf0023B0cee9C2fcde4066Fb28db47C28B305C', // nonce 273
+    positionManager: '0x30ea2A0b1724e5B6990012FddE2be43c8C305A53', // nonce 274
+    quoter: '0x8BBc11Eac969fEe66d6fF8e153F6f85aC646F372', //          nonce 275
+    coreAutolisting: '0xc7A5a5aa1e8d6eCD24E52319C5361ca177C48445', // nonce 276
+    freeAutolisting: '0x1bed4Cc1A0FC3CCcccc7fDc355e6c176333fBF41', // nonce 277 (278-280: setPaymentPrice)
+    poolOracle: '0xdeCd25deA6FE97227ceF92d9564e45D8F7C995A1', //      nonce 281
+    marginOracle: '0xd4491Be011BbC8C87daBf05c6095EE8C187d69C8', //    nonce 282 (283-285: setToken, 286: finishSetup)
+    marginModule: '0x9492A685076458b9f6ceAEF86B8C2b3d8190B0c0', //    nonce 287
+    feeCollector: '0x4B1743d558a58464Ace36364A6334B08b17eF811', //    nonce 288 (289: factory.setOwner)
   },
 }
 
@@ -190,6 +200,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 function plan(c: Chain, addr: Record<string, string>): Step[] {
   const at = (key: Key) => ethers.getContractAt(FQN[key], addr[key]) as Promise<any>
+  const oracle = marginOracleConfig(c.chainId)
   const steps: Step[] = []
   for (let i = 0; i < c.burns; i++) steps.push({ kind: 'burn', key: `burn nonce ${c.startNonce + BigInt(i)}` })
   if (!c.poolLib) steps.push({ kind: 'deploy', key: 'poolLib', args: () => [] })
@@ -225,8 +236,23 @@ function plan(c: Chain, addr: Record<string, string>): Step[] {
       done: async () => ((await (await at('coreAutolisting')).getPrices()) as any[]).some((p) => eq(p[0], token) && BigInt(p[1]) === price),
     })
   }
+  steps.push({ kind: 'deploy', key: 'poolOracle', args: () => [addr.factory, POOL_TWAP_WINDOW] })
+  if (oracle.twapSource) steps.push({ kind: 'deploy', key: 'twapSource', args: () => twapSourceArgs(oracle) })
+  steps.push({ kind: 'deploy', key: 'marginOracle', args: () => anchoredOracleArgs(oracle, addr.poolOracle, c.converter) })
+  for (const t of oracle.tokens) {
+    steps.push({
+      kind: 'call', key: `marginOracle.setToken(${t.symbol})`,
+      send: async (s, o) => (await at('marginOracle')).connect(s).setToken(...setTokenArgs(t, addr.twapSource), o),
+      done: async () => tokenIsSet(await at('marginOracle'), t, addr.twapSource),
+    })
+  }
   steps.push(
-    { kind: 'deploy', key: 'marginOracle', args: () => [addr.factory, TWAP_WINDOW] },
+    {
+      // Before the module: from here on every change to the oracle's prices waits two days.
+      kind: 'call', key: 'marginOracle.finishSetup()',
+      send: async (s, o) => (await at('marginOracle')).connect(s).finishSetup(o),
+      done: async () => await (await at('marginOracle')).setupFinished(),
+    },
     { kind: 'deploy', key: 'marginModule', args: () => [addr.factory, addr.router, addr.marginOracle] },
     { kind: 'deploy', key: 'feeCollector', args: () => [addr.factory, c.revenue, c.deployer, FEE_PROTOCOL, FEE_PROTOCOL] },
     {
@@ -308,18 +334,11 @@ async function preflight(c: Chain, state: Record<string, string>) {
     const size = ((await artifacts.readArtifact(fqn)).deployedBytecode.length - 2) / 2
     if (size > EIP170) fail(`${fqn} is ${size} bytes, over the EIP-170 limit of ${EIP170}`)
   }
+  await checkMarginOracleConfig(ethers.provider, marginOracleConfig(c.chainId))
   return poolHash
 }
 
-/** The margin module only accepts an oracle with a liquidation price (AnchoredOracle), and that one needs
- *  its price feeds set, the pools checked and `finishSetup` called. This script still deploys the plain
- *  pool oracle, so it stops here, before any transaction. */
-function assertMarginOracleSupported(): void {
-  fail('this script deploys Dex223Oracle, which the margin module refuses. Add the AnchoredOracle deployment and its token setup first.')
-}
-
 async function main() {
-  assertMarginOracleSupported()
   applyGasMargin()
   const { c, rehearsal } = await chainAndMode()
   const stateFile = path.join(process.cwd(), 'deployments', `${network.name}-${c.stateName}.json`)
@@ -441,7 +460,7 @@ async function main() {
     ['positionManager code carries positionDescriptor', async () => (await ethers.provider.getCode(addr.positionManager)).toLowerCase().includes(addr.positionDescriptor.slice(2).toLowerCase())],
     ...(['freeAutolisting', 'coreAutolisting'] as const).map((k): [string, () => Promise<boolean>] => [`${k} factory / registry / owner`, async () => { const x = await ct(k); return eq(await x.getFactory(), addr.factory) && eq(await x.getRegistry(), c.registry) && eq(await x.owner(), c.deployer) }]),
     ['coreAutolisting prices', async () => { const p: any[] = await (await ct('coreAutolisting')).getPrices(); return c.corePrices.every(([t, v]) => p.some((q) => eq(q[0], t) && BigInt(q[1]) === v)) }],
-    ['marginOracle.factory', async () => eq(await (await ct('marginOracle')).factory(), addr.factory)],
+    ...marginOracleChecks(marginOracleConfig(c.chainId), await ct('marginOracle'), await ct('poolOracle'), { factory: addr.factory, poolOracle: addr.poolOracle, converter: c.converter, twapSource: addr.twapSource, owner: c.deployer }),
     ['marginModule factory / router / oracle', async () => { const m = await ct('marginModule'); return eq(await m.factory(), addr.factory) && eq(await m.router(), addr.router) && eq(await m.priceOracle(), addr.marginOracle) }],
     ['feeCollector factory / revenue / owner', async () => { const x = await ct('feeCollector'); return eq(await x.factory(), addr.factory) && eq(await x.revenue(), c.revenue) && eq(await x.owner(), c.deployer) }],
     ['burned nonces created no contract', async () => (await Promise.all(burned.map((a) => ethers.provider.getCode(a)))).every((x) => x === '0x')],
@@ -457,6 +476,8 @@ async function main() {
   for (const [k, a] of Object.entries(addr)) console.log(`${k.padEnd(18)} ${a}`)
   console.log(`${'POOL_INIT_CODE_HASH'.padEnd(18)} ${poolHash}`)
   console.log(`\ngas used this run: ${gasTotal.toLocaleString()}   state: ${stateFile}`)
+  console.log('\nstill to do by hand:')
+  for (const x of MARGIN_FOLLOW_UP) console.log(`  - ${x}`)
   console.log(bad === 0 ? 'ALL CHECKS PASSED' : `${bad} CHECK(S) FAILED`)
   if (bad) process.exitCode = 1
 }
