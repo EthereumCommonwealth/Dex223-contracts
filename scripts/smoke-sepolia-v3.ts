@@ -65,6 +65,9 @@ async function main() {
     console.log(`  ok    ${label}  ${tx.hash}`)
     return r
   }
+  // AnchoredOracle has no feed for RED or TOT1, so no loan between them can open: stop before anything is sent.
+  const feed = await new ethers.Contract(st.marginOracle, ['function getLiquidationAmountOut(address,address,uint256) view returns (uint256)'], rpc).getLiquidationAmountOut(RED, TOT1, ONE).then(() => true, () => false)
+  if (!feed) fail(`the margin oracle ${st.marginOracle} does not price RED and TOT1. Use scripts/sepolia-margin-e2e.ts, which trades test USDC and USDT`)
   const red = new ethers.Contract(RED, ERC20, s)
   const tot1 = new ethers.Contract(TOT1, ERC20, s)
   for (const [t, c] of [[RED, red], [TOT1, tot1]] as const) {

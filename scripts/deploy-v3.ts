@@ -15,9 +15,8 @@
  *                  NFTDescriptor library and the descriptor linked to it are deployed just before the position
  *                  manager, which takes the descriptor as its third constructor argument.
  *   - #226 / #228  margin module on AnchoredOracle: Chainlink prices, checked against a second source and
- *                  Dex223's own pool. The pool oracle, the second source (mainnet) and the anchored oracle are
- *                  deployed, its tokens set and its setup closed, all before the module. Settings and feeds:
- *                  scripts/margin-oracle.ts.
+ *                  Dex223's own pool. The plan ends with setting its tokens and closing its setup. Settings and
+ *                  feeds: scripts/margin-oracle.ts.
  * The pool hash changes, so the factory and every contract that derives or trusts pool addresses is new:
  * validator, factory, router, position manager, quoter, both autolistings, margin oracle and module, and the
  * protocol fee collector, which becomes the factory owner. Converter, WETH9, registry and RevenueV2 are reused;
@@ -29,9 +28,9 @@
  * Mainnet layout. The deployer 0x9467 is also used on Sepolia (nonce 172 there), and a CREATE address depends
  * only on deployer and nonce, so a mainnet contract must not land on an address that holds a different
  * contract on Sepolia. Checked 2026-10-30: nonces 60-65 hold code on Sepolia (they carry zero-value burns);
- * 66-95 are permanently empty there (nonce already spent, no code), so the contracts go at 66-88 (66-67: pool and quote
+ * 66-95 are permanently empty there (nonce already spent, no code), so the contracts go at 66-83 (66-67: pool and quote
  * libraries, not reused because #195 and #142 changed them; 72-73: NFTDescriptor and the position descriptor,
- * bounty #70; 79-86: the margin oracles, their setup and the module). Each added step moves every later pin, so
+ * bounty #70; 79-82: the margin oracles and the module). Each added step moves every later pin, so
  * the table is recomputed whenever the plan changes.
  * Sepolia uses its own deployer 0x1b30 (mainnet nonce 0). v4 went out at nonces 68-82, v5 at 130-145 and v6 at
  * 161-179; the deployer's next free nonce was 266 on 2026-12-24, so v7 starts there. Re-check before a Sepolia
@@ -143,9 +142,9 @@ const MAINNET: Chain = {
     freeAutolisting: '0x7e13B5BD1Ed486e6457bF347d69956D0836E3397', // nonce 77 (78: setPaymentPrice)
     poolOracle: '0x46726544a9cb1FE30031991F0537d859238E9E35', //      nonce 79
     twapSource: '0xeb51B5B4A44029D24dDeebDf921a06Acde176C01', //      nonce 80
-    marginOracle: '0x458979c2Ccd9E9aCf78b3cfBd2658d92176798fd', //    nonce 81 (82-84: setToken, 85: finishSetup)
-    marginModule: '0x3317d61F136DBa04faF8DF304E07554ab08dCB0c', //    nonce 86
-    feeCollector: '0x772795945F11a0b0D00dF596d1a67DE447916227', //    nonce 87 (88: factory.setOwner)
+    marginOracle: '0x458979c2Ccd9E9aCf78b3cfBd2658d92176798fd', //    nonce 81
+    marginModule: '0x33022d280EaE9A157DeD24C7cF8C12D52E7307C1', //    nonce 82
+    feeCollector: '0xfe2Fbd042aa2882f598C7Ce856bb8dF66c535558', //    nonce 83 (84: factory.setOwner, then setToken and finishSetup)
   },
 }
 
@@ -183,15 +182,15 @@ const SEPOLIA: Chain = {
     coreAutolisting: '0xc7A5a5aa1e8d6eCD24E52319C5361ca177C48445', // nonce 276
     freeAutolisting: '0x1bed4Cc1A0FC3CCcccc7fDc355e6c176333fBF41', // nonce 277 (278-280: setPaymentPrice)
     poolOracle: '0xdeCd25deA6FE97227ceF92d9564e45D8F7C995A1', //      nonce 281
-    marginOracle: '0xd4491Be011BbC8C87daBf05c6095EE8C187d69C8', //    nonce 282 (283-285: setToken, 286: finishSetup)
-    marginModule: '0x9492A685076458b9f6ceAEF86B8C2b3d8190B0c0', //    nonce 287
-    feeCollector: '0x4B1743d558a58464Ace36364A6334B08b17eF811', //    nonce 288 (289: factory.setOwner)
+    marginOracle: '0xd4491Be011BbC8C87daBf05c6095EE8C187d69C8', //    nonce 282
+    marginModule: '0x74d4663320610beBEC399Bb1705628d759f0FfDD', //    nonce 283
+    feeCollector: '0x9a0A3bF3D9965aA6d0246e13e9b370357B278451', //    nonce 284 (285: factory.setOwner, then setToken and finishSetup)
   },
 }
 
 type Step =
   | { kind: 'deploy'; key: Key; args: () => any[]; libraries?: () => Record<string, string> }
-  | { kind: 'call'; key: string; send: (s: any, o: { nonce: bigint }) => Promise<any>; done: () => Promise<boolean> }
+  | { kind: 'call'; key: string; send: (s: any, o: { nonce: bigint }) => Promise<any>; done: () => Promise<boolean>; anyNonce?: boolean }
   | { kind: 'burn'; key: string } // zero-value self-transfer: consumes the nonce, creates nothing
 
 const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
@@ -239,30 +238,33 @@ function plan(c: Chain, addr: Record<string, string>): Step[] {
   steps.push({ kind: 'deploy', key: 'poolOracle', args: () => [addr.factory, POOL_TWAP_WINDOW] })
   if (oracle.twapSource) steps.push({ kind: 'deploy', key: 'twapSource', args: () => twapSourceArgs(oracle) })
   steps.push({ kind: 'deploy', key: 'marginOracle', args: () => anchoredOracleArgs(oracle, addr.poolOracle, c.converter) })
-  for (const t of oracle.tokens) {
-    steps.push({
-      kind: 'call', key: `marginOracle.setToken(${t.symbol})`,
-      send: async (s, o) => (await at('marginOracle')).connect(s).setToken(...setTokenArgs(t, addr.twapSource), o),
-      done: async () => tokenIsSet(await at('marginOracle'), t, addr.twapSource),
-    })
-  }
   steps.push(
-    {
-      // Before the module: from here on every change to the oracle's prices waits two days.
-      kind: 'call', key: 'marginOracle.finishSetup()',
-      send: async (s, o) => (await at('marginOracle')).connect(s).finishSetup(o),
-      done: async () => await (await at('marginOracle')).setupFinished(),
-    },
     { kind: 'deploy', key: 'marginModule', args: () => [addr.factory, addr.router, addr.marginOracle] },
     { kind: 'deploy', key: 'feeCollector', args: () => [addr.factory, c.revenue, c.deployer, FEE_PROTOCOL, FEE_PROTOCOL] },
     {
-      // Last: from here on, factory-owner actions go through collector.execute, owned by the deployer until the
+      // From here on, factory-owner actions go through collector.execute, owned by the deployer until the
       // multisig accepts it.
       kind: 'call', key: 'factory.setOwner(feeCollector)',
       send: async (s, o) => (await at('factory')).connect(s).setOwner(addr.feeCollector, o),
       done: async () => eq(await (await at('factory')).owner(), addr.feeCollector),
     },
   )
+  // Whether setToken succeeds depends on the prices in the block that includes it, and a reverted transaction still
+  // uses its nonce. So these run after every deployment, on whatever nonce is next: a revert moves no address, and
+  // running the script again repeats the step. Nothing can be borrowed before a token has its feed.
+  for (const t of oracle.tokens) {
+    steps.push({
+      kind: 'call', key: `marginOracle.setToken(${t.symbol})`, anyNonce: true,
+      send: async (s, o) => (await at('marginOracle')).connect(s).setToken(...setTokenArgs(t, addr.twapSource), o),
+      done: async () => tokenIsSet(await at('marginOracle'), t, addr.twapSource),
+    })
+  }
+  steps.push({
+    // From here on every change to the oracle's prices waits two days.
+    kind: 'call', key: 'marginOracle.finishSetup()', anyNonce: true,
+    send: async (s, o) => (await at('marginOracle')).connect(s).finishSetup(o),
+    done: async () => await (await at('marginOracle')).setupFinished(),
+  })
   return steps
 }
 
@@ -352,7 +354,7 @@ async function main() {
   const s = rehearsal ? await rehearsalSigner(c.deployer) : (await ethers.getSigners())[0]
   if (!eq(await s.getAddress(), c.deployer)) fail(`signer is ${await s.getAddress()}, expected deployer ${c.deployer}`)
 
-  // The layout is absolute: step i runs at nonce startNonce + i.
+  // The layout is absolute: step i runs at nonce startNonce + i (the `anyNonce` steps at the end: that or later).
   const nonceNow = BigInt(await ethers.provider.getTransactionCount(c.deployer))
   if (state.startNonce === undefined) {
     if (nonceNow !== c.startNonce) fail(`deployer nonce is ${nonceNow}, expected ${c.startNonce}. The layout was checked for these nonces; stop and investigate what used it.`)
@@ -393,7 +395,24 @@ async function main() {
     const st = steps[i]
     const nonce = start + BigInt(i)
     const doneKey = `done:${st.key}`
-    if (state[doneKey]) { console.log(`  skip  [${nonce}] ${st.key}`); continue }
+    if (state[doneKey]) {
+      if (st.kind === 'deploy' && state[`args:${st.key}`] !== JSON.stringify(st.args())) fail(`${st.key} was deployed with ${state[`args:${st.key}`]}, not ${JSON.stringify(st.args())}: the settings changed since`)
+      // Stop before finishSetup closes the oracle on settings that were edited since.
+      if (st.kind === 'call' && st.anyNonce) await eventually(`${st.key} is recorded, but the chain does not match scripts/margin-oracle.ts`, st.done, (v) => v === true)
+      console.log(`  skip  ${st.key}`); continue
+    }
+    if (st.kind === 'call' && st.anyNonce) {
+      if (await st.done()) { state[doneKey] = 'recovered'; save(); console.log(`  found ${st.key} already on chain`); continue }
+      const next = await ethers.provider.getTransactionCount(c.deployer)
+      if (BigInt(next) < nonce) fail(`deployer nonce ${next} is behind the plan (${nonce}); an earlier step is missing`)
+      process.stdout.write(`  send  [${next}] ${st.key} ...`)
+      const receipt = await mined((await st.send(s, { nonce: BigInt(next) })).hash, confirmations)
+      await eventually(`${st.key} effect`, () => st.done(), (v) => v === true)
+      gasTotal += receipt.gasUsed
+      state[doneKey] = receipt.hash; state[`block:${st.key}`] = String(receipt.blockNumber); save()
+      console.log(` ok  block ${receipt.blockNumber}  gas ${receipt.gasUsed.toLocaleString()}`)
+      continue
+    }
 
     // Recover from a crash between "mined" and "recorded": trust chain state, never resend.
     const current = BigInt(await ethers.provider.getTransactionCount(c.deployer))

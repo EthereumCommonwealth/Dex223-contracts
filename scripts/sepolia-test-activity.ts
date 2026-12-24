@@ -73,6 +73,9 @@ async function main() {
   const mm = await ethers.getContractAt('contracts/dex-core/Dex223MarginModule.sol:MarginModule', st.marginModule, s)
   // A module from before the terms check has no orderTerms: stop before anything is sent.
   if (!(await mm.orderTerms(0).then(() => true, () => false))) fail(`module ${mm.target} has no orderTerms: it is older than this script`)
+  // AnchoredOracle has no feed for RED or TOT1, so no loan between them can open: stop before anything is sent.
+  const feed = await new ethers.Contract(st.marginOracle, ['function getLiquidationAmountOut(address,address,uint256) view returns (uint256)'], rpc).getLiquidationAmountOut(RED, TOT1, ONE).then(() => true, () => false)
+  if (!feed) fail(`the margin oracle ${st.marginOracle} does not price RED and TOT1. Use scripts/sepolia-margin-e2e.ts, which trades test USDC and USDT`)
   const order = await mm.orders(orderId)
   if (!eq(order.owner, DEPLOYER) || !eq(order.baseAsset, RED)) fail(`order #${orderId} is not the deployer's RED order`)
 

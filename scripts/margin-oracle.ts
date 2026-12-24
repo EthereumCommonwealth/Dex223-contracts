@@ -169,6 +169,7 @@ export function marginOracleChecks(
 ): Check[] {
   const [first, ...others] = c.tokens
   return [
+    ['poolOracle owner', async () => eq(await poolOracle.owner(), at.owner)],
     ['poolOracle factory / window', async () => eq(await poolOracle.factory(), at.factory) && Number(await poolOracle.twapWindow()) === POOL_TWAP_WINDOW],
     ['marginOracle poolOracle / converter', async () => eq(await oracle.poolOracle(), at.poolOracle) && eq(await oracle.converter(), at.converter)],
     ['marginOracle grace / pool limit', async () => Number(await oracle.liquidationGrace()) === c.liquidationGrace && Number(await oracle.maxPoolDeviationBps()) === c.maxPoolDeviationBps],
@@ -181,8 +182,8 @@ export function marginOracleChecks(
 
 /// What no script does: printed at the end of a deployment.
 export const MARGIN_FOLLOW_UP = [
-  'move the oracle to its final owner: marginOracle.transferOwnership(owner), then the owner calls acceptOwnership()',
-  'run a keeper that calls marginOracle.poke(token) at least every 15 minutes while a feed is down',
+  'move BOTH oracles to their final owner: marginOracle and poolOracle each have transferOwnership(owner), then the owner calls acceptOwnership() on each. The pool oracle\'s owner can stop new loans at once (setMinLiquidity), without a delay',
+  'run a keeper that calls marginOracle.poke(token) every 5 minutes while a feed is down. A gap of more than 15 minutes starts the wait for the second source over',
   `grow the observation ring of every pool the module will price (increaseObservationCardinalityNext) and wait ${POOL_TWAP_WINDOW} s`,
   'a loan needs a pool of the pair on this factory whose price is within the limit of the feeds',
 ]

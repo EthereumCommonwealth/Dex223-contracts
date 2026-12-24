@@ -35,18 +35,15 @@ const DEPLOY_STATE = process.env.DEPLOY_STATE_FILE || path.join(process.cwd(), '
 const STATE = process.env.STATE_FILE || path.join(process.cwd(), '.sepolia-margin-e2e-state.json')
 const DEFAULTS: Record<string, { nfpm: string; tokenA: string; tokenB: string }> = {
   sepolia: {
-    nfpm: '0x068754a9fd1923d5c7b2da008c56ba0ef0958d7e',
-    tokenA: '0x94B57C03AA7D0335A8AA2124Abaa1ef3EBeD6811',
-    tokenB: '0xfDeC982113D87bc49A16FCef9A4B19BA67Dfa567',
+    nfpm: '0x461AFb20bB4b8f330608Ea582E13B1a6A749A4D0', // sepolia-v6
+    tokenA: '0xFC86A38E97F63852B49b61d44Eee4f937251ae1A', // test USDC
+    tokenB: '0xB8e96EB2A094e889AaCC9491fa0538F28517CC33', // test USDT
   },
 }
 const FEE = 3000
 const TICK_SPACING = 60
-const LIQUIDITY = ethers.parseEther('1000')
-const ORDER_DEPOSIT = ethers.parseEther('100')
-const LOAN = ethers.parseEther('1')
-const COLLATERAL = ethers.parseEther('1')
-const REWARD = ethers.parseEther('0.001')
+// In thousandths of a token; scaled by the tokens' decimals in main().
+let [LIQUIDITY, ORDER_DEPOSIT, LOAN, COLLATERAL, REWARD] = [1_000_000n, 100_000n, 1_000n, 1_000n, 1n]
 // interestRate is per 30 days with precision 10000. 100% per minute makes the debt (1 base) exceed the
 // position's value (1 base + 1 collateral) within about a minute of taking the loan.
 const INTEREST_100_PCT_PER_MINUTE = 10000n * 30n * 24n * 60n
@@ -100,9 +97,14 @@ async function main() {
     await ethers.provider.send('anvil_setBalance', [me, '0x' + ethers.parseEther('1').toString(16)])
   }
 
-  const erc20Abi = ['function balanceOf(address) view returns (uint256)', 'function approve(address,uint256) returns (bool)', 'function allowance(address,address) view returns (uint256)']
+  const erc20Abi = ['function balanceOf(address) view returns (uint256)', 'function approve(address,uint256) returns (bool)', 'function allowance(address,address) view returns (uint256)', 'function decimals() view returns (uint8)']
   const A = new ethers.Contract(tokenA, erc20Abi, s)
   const B = new ethers.Contract(tokenB, erc20Abi, s)
+  const decimals = Number(await A.decimals())
+  // The pool is seeded at 1:1 in raw units.
+  if (Number(await B.decimals()) !== decimals) fail('TOKEN_A and TOKEN_B must have the same decimals')
+  const units = (x: ethers.BigNumberish) => ethers.formatUnits(x, decimals)
+  ;[LIQUIDITY, ORDER_DEPOSIT, LOAN, COLLATERAL, REWARD] = [LIQUIDITY, ORDER_DEPOSIT, LOAN, COLLATERAL, REWARD].map((x) => x * 10n ** BigInt(decimals - 3))
   const factory: any = await ethers.getContractAt('contracts/dex-core/Dex223Factory.sol:Dex223Factory', dep.marginFactory, s)
   const nfpm: any = await ethers.getContractAt('contracts/dex-periphery/NonfungiblePositionManager.sol:DexaransNonfungiblePositionManager', nfpmAddr, s)
   // The module's oracle is AnchoredOracle, which only prices tokens with a feed; the pool part is a separate contract.
@@ -120,8 +122,8 @@ async function main() {
   console.log(`module     ${dep.marginModule}\noracle     ${dep.marginOracle}\nfactory    ${dep.marginFactory}\nnfpm       ${nfpmAddr}`)
   if (!eq(await nfpm.factory(), dep.marginFactory)) fail(`NFPM ${nfpmAddr} belongs to a different factory (${await nfpm.factory()})`)
   const balA = await A.balanceOf(me), balB = await B.balanceOf(me)
-  console.log(`tokenA     ${tokenA}  balance ${ethers.formatEther(balA)}  (base asset)`)
-  console.log(`tokenB     ${tokenB}  balance ${ethers.formatEther(balB)}  (collateral)`)
+  console.log(`tokenA     ${tokenA}  balance ${units(balA)}  (base asset)`)
+  console.log(`tokenB     ${tokenB}  balance ${units(balB)}  (collateral)`)
   if (balA < LIQUIDITY + ORDER_DEPOSIT || balB < LIQUIDITY + COLLATERAL) fail('not enough test tokens for the scenario')
   // This scenario seeds its pool at 1:1, so the two feeds have to agree with that (two dollar tokens, for example).
   for (const t of [tokenA, tokenB]) {
@@ -179,7 +181,7 @@ async function main() {
   // A swap after the ring grew writes an observation into the new slots; without it the oracle may still see
   // a single-slot ring. Cheap insurance on a real chain, and it also moves the ring past the window.
   if (!(await oracle.poolCanServeWindow(state.pool))) fail('pool still cannot serve the TWAP window; check observations')
-  console.log(`  ok    oracle can price ${state.pool}; quote 1 collateral -> ${ethers.formatEther(await oracle.getAmountOut(tokenA, tokenB, COLLATERAL))} base`)
+  console.log(`  ok    oracle can price ${state.pool}; quote 1 collateral -> ${units(await oracle.getAmountOut(tokenA, tokenB, COLLATERAL))} base`)
 
   // 5. Whitelist, order, deposit.
   const list = [tokenA, tokenB]
@@ -214,7 +216,7 @@ async function main() {
   })
   const positionId = BigInt(state.positionId)
   const [debt0, value0] = await mm.getPositionStatus(positionId)
-  console.log(`  pos   #${positionId} debt ${ethers.formatEther(debt0)} value ${ethers.formatEther(value0)} liquidatable ${await mm.subjectToLiquidation(positionId)}`)
+  console.log(`  pos   #${positionId} debt ${units(debt0)} value ${units(value0)} liquidatable ${await mm.subjectToLiquidation(positionId)}`)
 
   // 7. Wait for insolvency, then liquidate (or let the bot do it).
   await step('underwater', async () => {
@@ -236,7 +238,7 @@ async function main() {
       const note = await send('liquidated', mm.liquidate(positionId, me))
       const after = await A.balanceOf(me)
       state['val:reward received'] = (after - before).toString()
-      return `${note} reward ${ethers.formatEther(after - before)} base`
+      return `${note} reward ${units(after - before)} base`
     })
   } else {
     const minutes = Number(process.env.WAIT_BOT_MINUTES || 15)
@@ -253,7 +255,7 @@ async function main() {
   const order = await mm.orders(orderId)
   console.log('\nresult:')
   console.log(`  position #${positionId} open=${final.open} liquidator=${final.liquidator}`)
-  console.log(`  order #${orderId} balance ${ethers.formatEther(order.balance)} base (started ${ethers.formatEther(ORDER_DEPOSIT)}; lent 1, got back what the collateral sold for)`)
+  console.log(`  order #${orderId} balance ${units(order.balance)} base (started ${units(ORDER_DEPOSIT)}; lent 1, got back what the collateral sold for)`)
   console.log(`  open positions on the order: ${(await mm.order_status(orderId)).positions}`)
   state['val:position open'] = String(final.open); state['val:order balance'] = order.balance.toString(); save()
   console.log(final.open ? 'NOT LIQUIDATED' : 'LIQUIDATED')

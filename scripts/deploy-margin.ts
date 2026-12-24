@@ -26,7 +26,7 @@
  *   FACTORY, ROUTER      override the stack recorded in RECORD below
  *   KNOWN_POOL           any pool of the factory, used to prove the router derives this factory's pool
  *                        addresses (otherwise discovered from PoolCreated logs); SKIP_ROUTER_POOL_CHECK=1
- *                        to proceed on a factory without pools
+ *                        to proceed when none is found (a factory without pools)
  *   STATE_FILE           override deployments/<network>-margin.json
  *   ALLOW_SEPOLIA_COLLISION=1
  *                        mainnet only: proceed even if a predicted address already holds a contract on
@@ -137,11 +137,11 @@ async function preflight(factory: string, router: string): Promise<string> {
 async function checkRouterDerivesPools(factory: string, router: string) {
   const code = (await ethers.provider.getCode(router)).slice(2)
   const usesGetPool = code.includes(ethers.id('getPool(address,address,uint24)').slice(2, 10))
-  if (process.env.SKIP_ROUTER_POOL_CHECK === '1') { console.log('router     WARN pool-address derivation not checked (SKIP_ROUTER_POOL_CHECK=1)'); return }
-  const pool = await findOnePool(factory)
+  const { pool, why } = await findOnePool(factory)
   if (!pool) {
     if (usesGetPool) { console.log('router     resolves pools through factory.getPool()'); return }
-    return fail(`no pool of ${factory} found to check the router's pool-address derivation. Set KNOWN_POOL=0x... (any pool of this factory) or SKIP_ROUTER_POOL_CHECK=1`)
+    if (process.env.SKIP_ROUTER_POOL_CHECK === '1') { console.log(`router     WARN pool-address derivation not checked: ${why} (SKIP_ROUTER_POOL_CHECK=1)`); return }
+    return fail(`the router's pool-address derivation cannot be checked: ${why}. Set KNOWN_POOL=0x... (any pool of ${factory}), or SKIP_ROUTER_POOL_CHECK=1 if it has none`)
   }
   const p = new ethers.Contract(pool, ['function token0() view returns (address,address)', 'function token1() view returns (address,address)', 'function fee() view returns (uint24)'], ethers.provider)
   const [t0] = await p.token0(); const [t1] = await p.token1(); const fee = await p.fee()
@@ -154,8 +154,8 @@ async function checkRouterDerivesPools(factory: string, router: string) {
   fail(`router ${router} cannot derive pool ${pool} of factory ${factory}: its POOL_INIT_CODE_HASH belongs to a different pool bytecode. Use a router built for this factory.`)
 }
 
-async function findOnePool(factory: string): Promise<string | undefined> {
-  if (process.env.KNOWN_POOL) return ethers.getAddress(process.env.KNOWN_POOL)
+async function findOnePool(factory: string): Promise<{ pool?: string; why?: string }> {
+  if (process.env.KNOWN_POOL) return { pool: ethers.getAddress(process.env.KNOWN_POOL) }
   const f = new ethers.Contract(factory, ['event PoolCreated(address indexed token0_erc20, address indexed token1_erc20, address token0_erc223, address token1_erc223, uint24 indexed fee, int24 tickSpacing, address pool)'], ethers.provider)
   const latest = await ethers.provider.getBlockNumber()
   const CHUNK = 45_000
@@ -166,11 +166,10 @@ async function findOnePool(factory: string): Promise<string | undefined> {
     for (let i = 0; i < 3 && !logs; i++) {
       try { logs = await f.queryFilter(f.filters.PoolCreated(), from, to) } catch { await sleep(1000) }
     }
-    if (!logs) { if (++unread === 5) fail('the RPC does not answer log queries, so no pool could be looked up. Set KNOWN_POOL=0x... (any pool of this factory) or use another RPC'); continue }
-    if (logs.length) return logs[logs.length - 1].args.pool as string
+    if (!logs) { if (++unread === 5) break; continue }
+    if (logs.length) return { pool: logs[logs.length - 1].args.pool as string }
   }
-  if (unread) fail(`${unread} block ranges could not be searched for a pool of ${factory}. Set KNOWN_POOL=0x... or use another RPC`)
-  return undefined
+  return { why: unread ? 'the RPC did not answer some of the log queries' : 'the factory has no pool' }
 }
 
 /// Adds a 20% margin to every gas estimate. Only gas actually used is paid for.
@@ -206,7 +205,7 @@ async function checkSepoliaLayout(from: string, nonces: bigint[]) {
   }
 }
 
-async function runDeploy(s: any, from: string, key: Key, args: any[], confirmations: number) {
+async function runDeploy(s: any, from: string, key: Key, args: any[], confirmations: number, mainnet: boolean) {
   const json = JSON.stringify(args)
   if (state[`done:${key}`]) {
     if ((await ethers.provider.getCode(state[key])) === '0x') fail(`${key} is recorded at ${state[key]} but there is no code there; remove its entries from ${stateFile} to redeploy`)
@@ -238,6 +237,7 @@ async function runDeploy(s: any, from: string, key: Key, args: any[], confirmati
       return
     }
   }
+  if (mainnet) await checkSepoliaLayout(from, [BigInt(nonce)])
   process.stdout.write(`  send  ${key} ${json} ...`)
   state[`sent:${key}`] = JSON.stringify([nonce, json]); save()
   const F = await ethers.getContractFactory(FQN[key], s)
@@ -287,8 +287,11 @@ async function main() {
   )
 
   const nonce = BigInt(await ethers.provider.getTransactionCount(from))
-  const pending = steps.filter((x) => !state[`done:${x.key}`])
-  if (id === '1') await checkSepoliaLayout(from, pending.flatMap((x, i) => (x.kind === 'deploy' ? [nonce + BigInt(i)] : [])))
+  // A first look at the whole plan. runDeploy checks each address again when it sends, because a resumed run may
+  // find steps already on chain and use other nonces than these.
+  if (id === '1' && !Object.keys(state).some((k) => k.startsWith('sent:'))) {
+    await checkSepoliaLayout(from, steps.flatMap((x, i) => (x.kind === 'deploy' ? [nonce + BigInt(i)] : [])))
+  }
 
   const fee = await ethers.provider.getFeeData()
   const gwei = Number(ethers.formatUnits(fee.maxFeePerGas ?? fee.gasPrice ?? 0n, 'gwei'))
@@ -304,8 +307,12 @@ async function main() {
   save()
   console.log('\nexecuting:')
   for (const st of steps) {
-    if (st.kind === 'deploy') { await runDeploy(s, from, st.key, st.args(), confirmations); continue }
-    if (state[`done:${st.key}`]) { console.log(`  skip  ${st.key}`); continue }
+    if (st.kind === 'deploy') { await runDeploy(s, from, st.key, st.args(), confirmations, id === '1'); continue }
+    if (state[`done:${st.key}`]) {
+      // The settings may have been edited since. Stop before finishSetup closes the oracle on the old ones.
+      await eventually(`${st.key} is recorded, but the chain does not match scripts/margin-oracle.ts`, st.done, (v) => v === true)
+      console.log(`  skip  ${st.key}`); continue
+    }
     if (await st.done()) { state[`done:${st.key}`] = 'recovered'; save(); console.log(`  found ${st.key} already on chain`); continue }
     process.stdout.write(`  send  ${st.key} ...`)
     const receipt: any = await mined(ethers.provider as any, (await st.send()).hash, confirmations)
