@@ -69,5 +69,10 @@ of it. Approve the base asset to the module first.
   reward in between.
 - Do not remove a token from the oracle while an open order lists it: a position that holds it can then not
   be valued, so it can be neither liquidated nor, unless its base asset covers the debt, closed.
-- Swaps by the owner, new loans and deposits of other tokens need the oracle's strict price. While the pool is
-  away from the market, an owner can only swap a holding completely back to the base asset.
+- After the deadline of an unpaid loan the lender may also buy, frozen or not, but only as much as the base
+  asset still lacks to cover the debt. Send `liquidateBuy` and `positionClose` in one `multicall`, because
+  interest runs on.
+- New loans, deposits of other tokens and an owner's swaps into another token need the oracle's strict price.
+  An owner may always swap the last other holding completely back to the base asset, and may sell any part
+  of a holding into the base asset for at least 95% of the liquidation price.
+- A position whose base asset covers the debt closes without a price, except while a freeze is live (one hour).

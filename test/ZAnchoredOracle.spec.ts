@@ -1,6 +1,6 @@
 import { ethers } from 'hardhat'
 import { expect } from 'chai'
-import { loadFixture, setCode, time } from '@nomicfoundation/hardhat-network-helpers'
+import { loadFixture, setCode, takeSnapshot, time } from '@nomicfoundation/hardhat-network-helpers'
 import { completeFixture } from './shared/completeFixture'
 import { useRealTimePoolLib } from './shared/realTimePoolLib'
 import { encodePriceSqrt, expandTo18Decimals, FeeAmount, getMaxTick, getMinTick, TICK_SPACINGS } from './shared/utilities'
@@ -742,10 +742,10 @@ describe('AnchoredOracle', () => {
         expect((await c.mm.orders(0)).balance).to.be.gte(expandTo18Decimals(100))
       })
 
-      it('while the pool is off, an owner can only swap everything back to the base asset', async () => {
+      it('while the pool is off, an owner can swap everything back to the base asset, or part of it at a fair price', async () => {
         const c = await loadFixture(leveraged)
         await c.mm.takeLoan(0, DEBT, 0, 4n * ONE)
-        await c.pump(expandTo18Decimals(60))
+        await c.dump(expandTo18Decimals(60))
         const swap = (id: number, from: number, amount: bigint) =>
           c.mm.marginSwap(id, from, from, 1 - from, amount, from ? c.base.target : c.collat.target, FeeAmount.MEDIUM, 0, 0)
         await expect(c.mm.takeLoan(0, ONE, 0, ONE)).to.be.revertedWith('AO: pool price off')
@@ -757,6 +757,10 @@ describe('AnchoredOracle', () => {
         // Nor can such a token be added to hold up the position's value.
         await expect(c.mm.positionDeposit(1, c.collat.target, 1, ONE)).to.be.revertedWith('AO: pool price off')
         await c.mm.positionDeposit(1, c.base.target, 0, ONE)
+        // The pool now pays more than the market, so a part can be sold although the strict check still refuses.
+        await c.price(0.75)
+        await expect(c.oracle.getAmountOut(c.base.target, c.collat.target, ONE)).to.be.revertedWith('AO: pool price off')
+        await swap(1, 1, ONE)
       })
 
       it('a borrower cannot keep others out by freezing its own position, or by adding dust', async () => {
@@ -799,10 +803,30 @@ describe('AnchoredOracle', () => {
         for (const f of [c.feeds.base, c.feeds.collat]) await f.set(usd8(1))
         await expect(c.mm.positionClose(1, false)).to.be.revertedWith('Too little received')
         await expect(buy(c.other)).to.be.revertedWith('MM26')
+        const snapshot = await takeSnapshot()
         await buy(c.wallet)
-        await expect(buy(c.wallet)).to.be.revertedWith('MM26') // the debt is covered
-        await expect(c.mm.positionClose(1, false)).to.emit(c.mm, 'PositionClosed')
+        // Undo that purchase: the lender buys and closes in one transaction, as interest runs on.
+        await snapshot.restore()
+        const call = (fn: string, args: any[]) => c.mm.interface.encodeFunctionData(fn, args)
+        const [, before] = await c.mm.getPositionBalances(1)
+        await expect(c.mm.multicall([
+          call('liquidateBuy', [1, c.collat.target, ethers.MaxUint256]),
+          call('positionClose', [1, false]),
+        ])).to.emit(c.mm, 'PositionClosed')
+        // Only what the debt needed was bought (a little over 10 base at 97%); the borrower keeps the rest.
+        const [, after] = await c.mm.getPositionBalances(1)
+        expect(before - after).to.be.within(102n * ONE / 10n, 108n * ONE / 10n)
         await c.mm.connect(third).positionWithdraw(1, c.collat.target)
+      })
+
+      it('a lapsed freeze does not stop a covered position from closing without a price', async () => {
+        const c = await loadFixture(leveraged)
+        await frozen(c, 0.77, c.other)
+        await c.mm.positionDeposit(0, c.base.target, 0, 11n * ONE)
+        await c.feeds.collat.setBroken(true)
+        await expect(c.mm.positionClose(0, false)).to.be.reverted
+        await time.increase(HOUR + 1)
+        await expect(c.mm.positionClose(0, false)).to.emit(c.mm, 'PositionClosed')
       })
 
       it('a holding taken off the token list can no longer be bought, but can still be sold to close', async () => {

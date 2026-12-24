@@ -850,19 +850,31 @@ contract MarginModule is IOrderParams
         address _asset1 = positions[_positionId].assets[_assetId1];
         _validateAsset(_positionId, _asset1, _whitelistId1);
         _validateAsset(_positionId, _asset2, _whitelistId2);
-        _swap(_positionId, _asset1, _amount, _asset2, _feeTier, _minAmountOut, _priceLimitX96);
-        _requireSolventAfterSwap(_positionId);
+        (uint256 amountIn, uint256 amountOut) = _swap(_positionId, _asset1, _amount, _asset2, _feeTier, _minAmountOut, _priceLimitX96);
+        _requireSolventAfterSwap(_positionId, !_isFairSale(_positionId, _asset1, _asset2, amountIn, amountOut));
     }
 
     /// @dev An owner's swap must not leave the position liquidatable. Otherwise the owner could sell
     /// the borrowed funds into a pool they control at any price and walk away with the loan, leaving
     /// the lender with only the collateral. What the position still holds is valued at the strict price,
     /// as for a new loan: at the liquidation price, a token whose feed is wrong could stand in for the
-    /// loan. A swap that leaves only the base asset needs no price.
-    function _requireSolventAfterSwap(uint256 _positionId) internal {
-        (uint256 debt, uint256 value) = _positionValue(_positionId, true);
+    /// loan. A swap that leaves only the base asset needs no price, and a fair sale (_isFairSale) moves no
+    /// value out, so the liquidation price is enough for what is left.
+    function _requireSolventAfterSwap(uint256 _positionId, bool strict) private {
+        (uint256 debt, uint256 value) = _positionValue(_positionId, strict);
         require(value >= _liquidationThreshold(positions[_positionId].orderId, debt), "MM20");
         positionUnderwaterSince[_positionId] = 0;
+    }
+
+    /// @dev A sale into the base asset for at least FORCED_SWAP_MIN_OUT_BPS of the liquidation price. It lets an
+    /// owner reduce risk one holding at a time while the strict price of another holding is unavailable.
+    function _isFairSale(uint256 positionId, address asset, address buy, uint256 amountIn, uint256 amountOut) private view returns (bool) {
+        if (buy != positions[positionId].assets[0]) return false;
+        try IMarginOracle(priceOracle).getLiquidationAmountOut(buy, asset, amountIn) returns (uint256 fair) {
+            return amountOut >= fair * FORCED_SWAP_MIN_OUT_BPS / 10000;
+        } catch {
+            return false;
+        }
     }
 
     /// @dev Swap up to `_amount` of the position's `_asset1` (either version of the token) for `_asset2`.
@@ -876,12 +888,11 @@ contract MarginModule is IOrderParams
         uint24 _feeTier,
         uint256 _minAmountOut,
         uint160 _priceLimitX96
-    ) internal {
+    ) internal returns (uint256 amountInUsed, uint256 amountOut) {
         address pool = factory.getPool(_asset1, _asset2, _feeTier);
         require(pool != address(0));
 
         uint256 balInBefore = IERC20Minimal(_asset1).balanceOf(address(this));
-        uint256 amountOut;
         if (_isErc223SideOf(pool, _asset1)) {
             // The pool is called directly on this path, and it takes no price limit from here.
             require(_priceLimitX96 == 0);
@@ -891,11 +902,7 @@ contract MarginModule is IOrderParams
         }
         require(amountOut > 0);
         require(amountOut >= _minAmountOut, "MM21");
-        uint256 amountInUsed = balInBefore - IERC20Minimal(_asset1).balanceOf(address(this));
-        // A partial fill (owner's price limit) leaves the rest of the allowance standing, and a token
-        // like USDT then refuses the next approve, which would block every later sale of it.
-        if (amountInUsed < _amount) _approveRouter(_asset1, 0);
-
+        amountInUsed = balInBefore - IERC20Minimal(_asset1).balanceOf(address(this));
         // add new (received) asset to Position
         addAsset(_positionId, _asset2, amountOut);
         reduceAsset(_positionId, _asset1, amountInUsed);
@@ -926,6 +933,9 @@ contract MarginModule is IOrderParams
             sqrtPriceLimitX96: _priceLimitX96,
             prefer223Out: _isErc223SideOf(pool, _asset2)
         }));
+        // A partial fill (a price limit, or a pool out of liquidity) leaves the rest of the allowance standing,
+        // and a token like USDT then refuses the next approve, which would block every later sale of it.
+        if (IERC20Minimal(_asset1).allowance(address(this), address(router)) != 0) _approveRouter(_asset1, 0);
     }
 
     function _approveRouter(address asset, uint256 amount) private {
@@ -977,6 +987,11 @@ contract MarginModule is IOrderParams
     function _quote(bool strict, address base, address asset, uint256 amount) private view returns (uint256) {
         IMarginOracle oracle = IMarginOracle(priceOracle);
         return (strict ? oracle.getAmountOut : oracle.getLiquidationAmountOut)(base, asset, amount);
+    }
+
+    /// @dev A position that was never frozen has frozenTime 0, which is long past.
+    function _freezeLive(Position storage position) private view returns (bool) {
+        return block.timestamp - position.frozenTime <= MAX_FREEZE_DURATION;
     }
 
     function _baseCoversDebt(Position storage position) private view returns (bool) {
@@ -1106,7 +1121,7 @@ contract MarginModule is IOrderParams
 
         // A live freeze (placed earlier and not yet lapsed) completes the liquidation; otherwise this
         // call places or renews the freeze.
-        if (position.frozenTime > 0 && block.timestamp - position.frozenTime <= MAX_FREEZE_DURATION)
+        if (_freezeLive(position))
         {
             require(block.timestamp > position.frozenTime, "MM24");
             _requireMayRealizeLoss(positionId);
@@ -1148,22 +1163,25 @@ contract MarginModule is IOrderParams
     /// applies. An amount above the holding buys all of it, so a deposit made just before cannot leave a
     /// rest behind; send the purchases and liquidate() in one multicall to be sure of the reward.
     ///
-    /// The lender may also buy from an expired loan that is not repaid, frozen or not, until the base asset
-    /// covers the debt, and then close it: a healthy position could otherwise not be closed while the pool
+    /// The lender may also buy from an expired loan that is not repaid, frozen or not, but only as much as the
+    /// base asset still lacks to cover the debt, and then close it (in one multicall, as interest runs on): a healthy position could otherwise not be closed while the pool
     /// is off.
     function liquidateBuy(uint256 positionId, address asset, uint256 amount) public {
         _liquidateStep(positionId, asset, amount, true);
     }
 
+    function _buyPrice(address base, address asset, uint256 amount) private view returns (uint256) {
+        return _quote(false, base, asset, amount) * LIQUIDATION_BUY_BPS / 10000 + 1;
+    }
+
     function _liquidateStep(uint256 positionId, address asset, uint256 amount, bool buy) private nonReentrant {
         Position storage position = positions[positionId];
 
-        if (buy && block.timestamp >= position.deadline && msg.sender == orders[position.orderId].owner) {
-            require(position.open && !_baseCoversDebt(position), "MM26");
-        } else {
+        bool expired = buy && position.open && block.timestamp >= position.deadline
+            && msg.sender == orders[position.orderId].owner && !_baseCoversDebt(position);
+        if (!expired) {
             require(
-                position.open && position.frozenTime > 0 && block.timestamp > position.frozenTime
-                    && block.timestamp - position.frozenTime <= MAX_FREEZE_DURATION,
+                position.open && _freezeLive(position) && block.timestamp > position.frozenTime,
                 "MM26"
             );
             _requireLiquidatable(positionId);
@@ -1186,7 +1204,17 @@ contract MarginModule is IOrderParams
             address base = position.assets[0];
             if (amount > position.balances[id]) amount = position.balances[id];
             // Rounded up, so that no amount is free.
-            uint256 price = _quote(false, base, asset, amount) * LIQUIDATION_BUY_BPS / 10000 + 1;
+            uint256 price = _buyPrice(base, asset, amount);
+            if (expired) {
+                // No more than the debt still needs: the rest belongs to the borrower.
+                uint256 missing = calculateDebtAmount(position) - position.balances[0];
+                if (price > missing) {
+                    amount = amount * missing / price + 1;
+                    if (amount > position.balances[id]) amount = position.balances[id];
+                    price = _buyPrice(base, asset, amount);
+                    if (price < missing) price = missing; // rounding must not leave the debt a unit short
+                }
+            }
             reduceAsset(positionId, asset, amount);
             addAsset(positionId, base, price);
             _receiveAsset(base, price);
@@ -1235,9 +1263,9 @@ contract MarginModule is IOrderParams
         // liquidation that is still due, and that is what the check below guards. A position that
         // recovered after being frozen repays the lender in full here instead of staying locked.
         // A position that already holds the whole debt in the base asset repays it without any sale, so it
-        // needs no price and can close while the oracle has none. Not while it is frozen: the borrower
+        // needs no price and can close while the oracle has none. Not while a freeze is live: the borrower
         // could then take the reward from a liquidator who has just sold or bought its holdings.
-        require((position.frozenTime == 0 && _baseCoversDebt(position)) || !subjectToLiquidation(positionId), "MM30");
+        require((!_freezeLive(position) && _baseCoversDebt(position)) || !subjectToLiquidation(positionId), "MM30");
 
         // Sell other holdings only until the base asset covers the debt, then the debt must be
         // repaid in full. The liquidation fee goes back to the closer.
