@@ -63,7 +63,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import { assertPoolHash } from './pool-hash'
 import { mined as minedOn } from './tx-wait'
-import { MARGIN_FOLLOW_UP, POOL_TWAP_WINDOW, anchoredOracleArgs, checkMarginOracleConfig, marginOracleChecks, marginOracleConfig, setTokenArgs, tokenIsSet, twapSourceArgs } from './margin-oracle'
+import { MARGIN_FOLLOW_UP, POOL_TWAP_WINDOW, anchoredOracleArgs, assertNoDroppedTokens, checkMarginOracleConfig, errorText, marginOracleChecks, marginOracleConfig, preflightMarginOracle, recordSetToken, setTokenArgs, tokenIsSet, twapSourceArgs } from './margin-oracle'
 import { NFT_DESCRIPTOR_LIB_FQN, POSITION_DESCRIPTOR_FQN, descriptorLibraries, nativeCurrencyLabel } from './position-descriptor'
 
 const FQN = {
@@ -336,9 +336,12 @@ async function preflight(c: Chain, state: Record<string, string>) {
     const size = ((await artifacts.readArtifact(fqn)).deployedBytecode.length - 2) / 2
     if (size > EIP170) fail(`${fqn} is ${size} bytes, over the EIP-170 limit of ${EIP170}`)
   }
-  await checkMarginOracleConfig(ethers.provider, marginOracleConfig(c.chainId))
+  await preflightMarginOracle(ethers.provider, marginOracleConfig(c.chainId), state.startNonce !== undefined)
   return poolHash
 }
+
+// The module is on chain and the oracle's setup is not closed yet.
+let setupOpen = false
 
 async function main() {
   applyGasMargin()
@@ -391,6 +394,8 @@ async function main() {
   const mined = (hash: string, n: number) => minedOn(ethers.provider as any, hash, n)
   let gasTotal = 0n
   console.log('\nexecuting:')
+  let pricesChecked = false
+  const oracleCfg = marginOracleConfig(c.chainId)
   for (let i = 0; i < steps.length; i++) {
     const st = steps[i]
     const nonce = start + BigInt(i)
@@ -405,6 +410,12 @@ async function main() {
       if (await st.done()) { state[doneKey] = 'recovered'; save(); console.log(`  found ${st.key} already on chain`); continue }
       const next = await ethers.provider.getTransactionCount(c.deployer)
       if (BigInt(next) < nonce) fail(`deployer nonce ${next} is behind the plan (${nonce}); an earlier step is missing`)
+      if (!pricesChecked) {
+        setupOpen = true
+        await checkMarginOracleConfig(ethers.provider, oracleCfg); pricesChecked = true
+      }
+      const token = oracleCfg.tokens.find((t) => st.key === `marginOracle.setToken(${t.symbol})`)
+      if (token) { recordSetToken(state, token); save() } else await assertNoDroppedTokens(state, oracleCfg, await ethers.getContractAt(FQN.marginOracle, addr.marginOracle))
       process.stdout.write(`  send  [${next}] ${st.key} ...`)
       const receipt = await mined((await st.send(s, { nonce: BigInt(next) })).hash, confirmations)
       await eventually(`${st.key} effect`, () => st.done(), (v) => v === true)
@@ -464,6 +475,8 @@ async function main() {
   state.converter = c.converter; state.weth9 = c.weth9; state.registry = c.registry; state.revenue = c.revenue
   save()
 
+  setupOpen = false
+
   // ---- read everything back from chain ------------------------------------------------------------
   console.log('\nverifying on-chain state:')
   const ct = async (k: Key) => (await ethers.getContractAt(FQN[k], addr[k])) as any
@@ -479,7 +492,7 @@ async function main() {
     ['positionManager code carries positionDescriptor', async () => (await ethers.provider.getCode(addr.positionManager)).toLowerCase().includes(addr.positionDescriptor.slice(2).toLowerCase())],
     ...(['freeAutolisting', 'coreAutolisting'] as const).map((k): [string, () => Promise<boolean>] => [`${k} factory / registry / owner`, async () => { const x = await ct(k); return eq(await x.getFactory(), addr.factory) && eq(await x.getRegistry(), c.registry) && eq(await x.owner(), c.deployer) }]),
     ['coreAutolisting prices', async () => { const p: any[] = await (await ct('coreAutolisting')).getPrices(); return c.corePrices.every(([t, v]) => p.some((q) => eq(q[0], t) && BigInt(q[1]) === v)) }],
-    ...marginOracleChecks(marginOracleConfig(c.chainId), await ct('marginOracle'), await ct('poolOracle'), { factory: addr.factory, poolOracle: addr.poolOracle, converter: c.converter, twapSource: addr.twapSource, owner: c.deployer }),
+    ...marginOracleChecks(marginOracleConfig(c.chainId), await ct('marginOracle'), await ct('poolOracle'), state, { factory: addr.factory, poolOracle: addr.poolOracle, converter: c.converter, twapSource: addr.twapSource, owner: c.deployer }),
     ['marginModule factory / router / oracle', async () => { const m = await ct('marginModule'); return eq(await m.factory(), addr.factory) && eq(await m.router(), addr.router) && eq(await m.priceOracle(), addr.marginOracle) }],
     ['feeCollector factory / revenue / owner', async () => { const x = await ct('feeCollector'); return eq(await x.factory(), addr.factory) && eq(await x.revenue(), c.revenue) && eq(await x.owner(), c.deployer) }],
     ['burned nonces created no contract', async () => (await Promise.all(burned.map((a) => ethers.provider.getCode(a)))).every((x) => x === '0x')],
@@ -501,4 +514,8 @@ async function main() {
   if (bad) process.exitCode = 1
 }
 
-main().catch((e) => { console.error(`\nABORTED: ${e.message ?? e}`); process.exitCode = 1 })
+main().catch((e) => {
+  console.error(`\nABORTED: ${errorText(e)}`)
+  if (setupOpen) console.error('The margin module is deployed, but its oracle is not finished. Do not use or announce the module until this script has been run again and passes.')
+  process.exitCode = 1
+})

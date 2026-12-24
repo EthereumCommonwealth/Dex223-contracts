@@ -16,7 +16,7 @@
  *   SELF_LIQUIDATE=1     liquidate from this key instead of waiting for the bot
  *   WAIT_BOT_MINUTES     how long to wait for the bot before giving up (default 15)
  *   STATE_FILE           default .sepolia-margin-e2e-state.json; delete a `done:` key to redo a step
- *   DEPLOY_STATE_FILE    where deploy-margin.ts recorded marginOracle/marginModule (default deployments/<network>-margin.json)
+ *   DEPLOY_STATE_FILE    where deploy-margin.ts recorded marginOracle/marginModule (default deployments/<network>-margin.json, on anvil <network>-margin-rehearsal.json)
  *
  * Steps are idempotent and recorded, so the script can be re-run after the TWAP window has elapsed
  * (it exits early, with the remaining wait, when the pool cannot serve the window yet).
@@ -31,7 +31,6 @@ function predictTokenListsID(tokens: string[], isContract: boolean): string {
 }
 
 
-const DEPLOY_STATE = process.env.DEPLOY_STATE_FILE || path.join(process.cwd(), 'deployments', `${network.name}-margin.json`)
 const STATE = process.env.STATE_FILE || path.join(process.cwd(), '.sepolia-margin-e2e-state.json')
 const DEFAULTS: Record<string, { nfpm: string; tokenA: string; tokenB: string }> = {
   sepolia: {
@@ -82,6 +81,10 @@ async function send(label: string, p: Promise<any>) {
 async function main() {
   if (network.name !== 'sepolia') fail(`this scenario is for --network sepolia (or a local fork exposed as sepolia), not '${network.name}'`)
   try { anvil = /anvil/i.test(await ethers.provider.send('web3_clientVersion', [])) } catch { anvil = false }
+  // hardhat-ethers sends the bare estimate as the limit. A mint has 0.4% to spare there and fails now and then.
+  const estimate = ethers.provider.estimateGas.bind(ethers.provider)
+  ;(ethers.provider as any).estimateGas = async (tx: any) => ((await estimate(tx)) * 120n) / 100n
+  const DEPLOY_STATE = process.env.DEPLOY_STATE_FILE || path.join(process.cwd(), 'deployments', `${network.name}-margin${anvil ? '-rehearsal' : ''}.json`)
   if (!fs.existsSync(DEPLOY_STATE)) fail(`${DEPLOY_STATE} not found: run scripts/deploy-margin.ts first`)
   const dep: State = JSON.parse(fs.readFileSync(DEPLOY_STATE, 'utf8'))
   for (const k of ['marginOracle', 'marginModule', 'marginFactory', 'marginRouter']) if (!dep[k]) fail(`${DEPLOY_STATE} has no ${k}`)
@@ -103,7 +106,7 @@ async function main() {
   const decimals = Number(await A.decimals())
   // The pool is seeded at 1:1 in raw units.
   if (Number(await B.decimals()) !== decimals) fail('TOKEN_A and TOKEN_B must have the same decimals')
-  const units = (x: ethers.BigNumberish) => ethers.formatUnits(x, decimals)
+  const units = (x: any) => ethers.formatUnits(x, decimals)
   ;[LIQUIDITY, ORDER_DEPOSIT, LOAN, COLLATERAL, REWARD] = [LIQUIDITY, ORDER_DEPOSIT, LOAN, COLLATERAL, REWARD].map((x) => x * 10n ** BigInt(decimals - 3))
   const factory: any = await ethers.getContractAt('contracts/dex-core/Dex223Factory.sol:Dex223Factory', dep.marginFactory, s)
   const nfpm: any = await ethers.getContractAt('contracts/dex-periphery/NonfungiblePositionManager.sol:DexaransNonfungiblePositionManager', nfpmAddr, s)
@@ -125,6 +128,10 @@ async function main() {
   console.log(`tokenA     ${tokenA}  balance ${units(balA)}  (base asset)`)
   console.log(`tokenB     ${tokenB}  balance ${units(balB)}  (collateral)`)
   if (balA < LIQUIDITY + ORDER_DEPOSIT || balB < LIQUIDITY + COLLATERAL) fail('not enough test tokens for the scenario')
+  // Progress only counts for the module and pair it was made with.
+  const subject = [dep.marginModule, tokenA, tokenB].join(' ').toLowerCase()
+  if (Object.keys(state).length && state.subject !== subject) fail(`${STATE} belongs to another module or token pair: move it away, or set STATE_FILE`)
+  state.subject = subject; save()
   // This scenario seeds its pool at 1:1, so the two feeds have to agree with that (two dollar tokens, for example).
   for (const t of [tokenA, tokenB]) {
     if ((await anchored.tokens(t)).feed === ethers.ZeroAddress) fail(`${t} has no price feed in the margin oracle: set TOKEN_A and TOKEN_B to tokens listed in scripts/margin-oracle.ts`)
@@ -182,6 +189,9 @@ async function main() {
   // a single-slot ring. Cheap insurance on a real chain, and it also moves the ring past the window.
   if (!(await oracle.poolCanServeWindow(state.pool))) fail('pool still cannot serve the TWAP window; check observations')
   console.log(`  ok    oracle can price ${state.pool}; quote 1 collateral -> ${units(await oracle.getAmountOut(tokenA, tokenB, COLLATERAL))} base`)
+
+  // The module asks for the strict price: feeds fresh, and this pool within the limit of them.
+  try { await anchored.getAmountOut(tokenA, tokenB, COLLATERAL) } catch (e: any) { fail(`the margin oracle refuses a price for this pair (${e.reason ?? e.shortMessage}), so a loan would fail`) }
 
   // 5. Whitelist, order, deposit.
   const list = [tokenA, tokenB]

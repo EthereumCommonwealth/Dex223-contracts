@@ -40,7 +40,8 @@ import { ethers, network, artifacts } from 'hardhat'
 import * as fs from 'fs'
 import * as path from 'path'
 import { mined } from './tx-wait'
-import { MARGIN_FOLLOW_UP, POOL_TWAP_WINDOW, anchoredOracleArgs, checkMarginOracleConfig, marginOracleChecks, marginOracleConfig, setTokenArgs, tokenIsSet, twapSourceArgs } from './margin-oracle'
+import { declaredPoolHash } from './pool-hash'
+import { MARGIN_FOLLOW_UP, POOL_TWAP_WINDOW, anchoredOracleArgs, assertNoDroppedTokens, checkMarginOracleConfig, errorText, marginOracleChecks, marginOracleConfig, preflightMarginOracle, recordSetToken, setTokenArgs, tokenIsSet, twapSourceArgs } from './margin-oracle'
 
 const EIP170 = 24576
 const SEPOLIA_RPC = process.env.SEPOLIA_RPC_URL || 'https://ethereum-sepolia-rpc.publicnode.com'
@@ -140,7 +141,11 @@ async function checkRouterDerivesPools(factory: string, router: string) {
   const { pool, why } = await findOnePool(factory)
   if (!pool) {
     if (usesGetPool) { console.log('router     resolves pools through factory.getPool()'); return }
-    if (process.env.SKIP_ROUTER_POOL_CHECK === '1') { console.log(`router     WARN pool-address derivation not checked: ${why} (SKIP_ROUTER_POOL_CHECK=1)`); return }
+    if (process.env.SKIP_ROUTER_POOL_CHECK === '1') {
+      // With no pool to compare, at least hold the router to the pool bytecode of this checkout.
+      if (!code.toLowerCase().includes(declaredPoolHash().slice(2).toLowerCase())) fail(`router ${router} does not carry this checkout's POOL_INIT_CODE_HASH ${declaredPoolHash()}. Set KNOWN_POOL=0x... to check it against a real pool`)
+      console.log(`router     WARN pool-address derivation not checked: ${why} (SKIP_ROUTER_POOL_CHECK=1)`); return
+    }
     return fail(`the router's pool-address derivation cannot be checked: ${why}. Set KNOWN_POOL=0x... (any pool of ${factory}), or SKIP_ROUTER_POOL_CHECK=1 if it has none`)
   }
   const p = new ethers.Contract(pool, ['function token0() view returns (address,address)', 'function token1() view returns (address,address)', 'function fee() view returns (uint24)'], ethers.provider)
@@ -261,7 +266,7 @@ async function main() {
   if (state.marginFactory && (!eq(state.marginFactory, factory) || !eq(state.marginRouter, router))) fail(`${stateFile} is for factory ${state.marginFactory} and router ${state.marginRouter}; start a new one for ${factory}`)
   const converter = await preflight(factory, router)
   const cfg = marginOracleConfig(chainId)
-  await checkMarginOracleConfig(ethers.provider, cfg)
+  await preflightMarginOracle(ethers.provider, cfg, state.marginFactory !== undefined)
   const s = await signer(DEPLOYER[id], rehearsal)
   const from: string = await s.getAddress()
 
@@ -272,7 +277,7 @@ async function main() {
   for (const t of cfg.tokens) {
     steps.push({
       kind: 'call', key: `marginOracle.setToken(${t.symbol})`,
-      send: async () => (await oracle()).setToken(...setTokenArgs(t, state.twapSource)),
+      send: async () => { recordSetToken(state, t); save(); return (await oracle()).setToken(...setTokenArgs(t, state.twapSource)) },
       done: async () => tokenIsSet(await oracle(), t, state.twapSource),
     })
   }
@@ -280,7 +285,7 @@ async function main() {
     {
       // Before the module: from here on every change to the oracle's prices waits two days.
       kind: 'call', key: 'marginOracle.finishSetup()',
-      send: async () => (await oracle()).finishSetup(),
+      send: async () => { await assertNoDroppedTokens(state, cfg, await oracle()); return (await oracle()).finishSetup() },
       done: async () => await (await oracle()).setupFinished(),
     },
     { kind: 'deploy', key: 'marginModule', args: () => [factory, router, state.marginOracle] },
@@ -306,6 +311,7 @@ async function main() {
   state.converter = converter
   save()
   console.log('\nexecuting:')
+  let pricesChecked = false
   for (const st of steps) {
     if (st.kind === 'deploy') { await runDeploy(s, from, st.key, st.args(), confirmations, id === '1'); continue }
     if (state[`done:${st.key}`]) {
@@ -314,6 +320,7 @@ async function main() {
       console.log(`  skip  ${st.key}`); continue
     }
     if (await st.done()) { state[`done:${st.key}`] = 'recovered'; save(); console.log(`  found ${st.key} already on chain`); continue }
+    if (!pricesChecked) { await checkMarginOracleConfig(ethers.provider, cfg); pricesChecked = true }
     process.stdout.write(`  send  ${st.key} ...`)
     const receipt: any = await mined(ethers.provider as any, (await st.send()).hash, confirmations)
     await eventually(`${st.key} effect`, st.done, (v) => v === true)
@@ -324,7 +331,7 @@ async function main() {
   console.log('\nverifying on-chain state:')
   const m: any = await ethers.getContractAt(FQN.marginModule, state.marginModule)
   const checks: [string, () => Promise<boolean>][] = [
-    ...marginOracleChecks(cfg, await oracle(), await ethers.getContractAt(FQN.poolOracle, state.poolOracle), { factory, poolOracle: state.poolOracle, converter, twapSource: state.twapSource, owner: from }),
+    ...marginOracleChecks(cfg, await oracle(), await ethers.getContractAt(FQN.poolOracle, state.poolOracle), state, { factory, poolOracle: state.poolOracle, converter, twapSource: state.twapSource, owner: from }),
     ['marginModule factory / router / oracle', async () => eq(await m.factory(), factory) && eq(await m.router(), router) && eq(await m.priceOracle(), state.marginOracle)],
   ]
   let bad = 0
@@ -343,4 +350,4 @@ async function main() {
   if (bad) process.exitCode = 1
 }
 
-main().catch((e) => { console.error(`\nABORTED: ${e.message ?? e}`); process.exitCode = 1 })
+main().catch((e) => { console.error(`\nABORTED: ${errorText(e)}`); process.exitCode = 1 })

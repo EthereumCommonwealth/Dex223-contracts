@@ -140,6 +140,41 @@ export async function checkMarginOracleConfig(provider: ethers.Provider, c: Marg
   console.log(`second     ${priced.symbol.padEnd(6)} $${price.toFixed(2)}  ${gapBps.toFixed(0)} bps from the feed, limit ${limit}; liquidity ${liquidity}, floor ${w.minLiquidity}`)
 }
 
+/// The live check, for a script that can be resumed. A fresh run stops on any problem. A resumed one only warns:
+/// a price that is off for an hour must not block the steps that do not use prices. The scripts check again, as a
+/// hard stop, before the first setToken they send.
+export async function preflightMarginOracle(provider: ethers.Provider, c: MarginOracleConfig, resumed: boolean): Promise<void> {
+  try { await checkMarginOracleConfig(provider, c) } catch (e: any) {
+    if (!resumed) throw e
+    console.log(`WARN       ${errorText(e)}. Tokens are not set on the oracle until this passes`)
+  }
+}
+
+const SENT = 'sent:marginOracle.setToken('
+
+/// Recorded before a setToken is sent, so a token is known even if the run stops before the receipt.
+export const recordSetToken = (state: Record<string, string>, t: OracleToken) => { state[`${SENT}${t.symbol}) ${t.token}`] = t.token }
+
+/// Tokens an earlier run put on the oracle that the settings no longer name, by address. The oracle would keep
+/// pricing them, and removing one takes two days. `state` is the script's deployment record.
+export async function droppedTokens(state: Record<string, string>, c: MarginOracleConfig, oracle: any): Promise<string[]> {
+  const out: string[] = []
+  for (const [k, address] of Object.entries(state)) {
+    if (!k.startsWith(SENT) || c.tokens.some((t) => eq(t.token, address))) continue
+    if ((await oracle.tokens(address)).feed !== ethers.ZeroAddress) out.push(address)
+  }
+  return out
+}
+
+/// Run right before finishSetup.
+export async function assertNoDroppedTokens(state: Record<string, string>, c: MarginOracleConfig, oracle: any): Promise<void> {
+  const dropped = await droppedTokens(state, c, oracle)
+  if (dropped.length) fail(`the oracle prices ${dropped.join(', ')}, which an earlier run set and scripts/margin-oracle.ts no longer names. Put it back, or take it off the oracle with removeToken (two days) first`)
+}
+
+/// RPC errors carry the request URL, and that can hold an API key.
+export const errorText = (e: any): string => String(e?.message ?? e).replace(/(https?|wss?):\/\/[^\s"',)]+/g, '<url>')
+
 export function twapSourceArgs(c: MarginOracleConfig): any[] {
   const w = c.twapSource ?? fail('this chain has no second source')
   return [w.pool, w.token, w.window, w.minLiquidity.toString()]
@@ -164,11 +199,15 @@ type Check = [string, () => Promise<boolean>]
 
 /// Read back from chain after a deployment. `at` holds the addresses it produced.
 export function marginOracleChecks(
-  c: MarginOracleConfig, oracle: any, poolOracle: any,
+  c: MarginOracleConfig, oracle: any, poolOracle: any, state: Record<string, string>,
   at: { factory: string; poolOracle: string; converter: string; twapSource?: string; owner: string },
 ): Check[] {
   const [first, ...others] = c.tokens
+  const w = c.twapSource
+  const twap = new ethers.Contract(at.twapSource ?? ethers.ZeroAddress, ['function pool() view returns (address)', 'function token() view returns (address)', 'function window() view returns (uint32)', 'function minLiquidity() view returns (uint128)'], oracle.runner) as any
   return [
+    ...(w ? [['twapSource pool / token / window / floor', async () => eq(await twap.pool(), w.pool) && eq(await twap.token(), w.token) && Number(await twap.window()) === w.window && BigInt(await twap.minLiquidity()) === w.minLiquidity] as Check] : []),
+    ['marginOracle prices no token outside the settings', async () => (await droppedTokens(state, c, oracle)).length === 0],
     ['poolOracle owner', async () => eq(await poolOracle.owner(), at.owner)],
     ['poolOracle factory / window', async () => eq(await poolOracle.factory(), at.factory) && Number(await poolOracle.twapWindow()) === POOL_TWAP_WINDOW],
     ['marginOracle poolOracle / converter', async () => eq(await oracle.poolOracle(), at.poolOracle) && eq(await oracle.converter(), at.converter)],
