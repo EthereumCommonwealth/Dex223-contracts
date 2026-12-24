@@ -107,6 +107,8 @@ async function main() {
   const nfpm: any = await ethers.getContractAt('contracts/dex-periphery/NonfungiblePositionManager.sol:DexaransNonfungiblePositionManager', nfpmAddr, s)
   const oracle: any = await ethers.getContractAt('contracts/dex-core/Dex223Oracle.sol:Oracle', dep.marginOracle, s)
   const mm: any = await ethers.getContractAt('contracts/dex-core/Dex223MarginModule.sol:MarginModule', dep.marginModule, s)
+  // A module from before the terms check has no orderTerms: stop before anything is sent.
+  if (!(await mm.orderTerms(0).then(() => true, () => false))) fail(`module ${mm.target} has no orderTerms: it is older than this script`)
 
   console.log('='.repeat(90))
   console.log(`Margin end-to-end -> ${network.name.toUpperCase()}${anvil ? ' (anvil fork, time can be advanced)' : ''}`)

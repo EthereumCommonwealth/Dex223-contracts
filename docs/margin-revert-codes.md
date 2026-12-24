@@ -60,6 +60,9 @@ liquidation for 24 hours; inside the 10% buffer and after the window, anyone may
 block as the terms shown to the borrower (one multicall, or the same block number), and never fetch a fresh
 one when the loan is sent: that would accept whatever the terms have become.
 
+An order may use a listing contract as its token list. Its answers can change without a new fingerprint. They only
+decide what may be bought or deposited: a holding that leaves the list can still be sold.
+
 `MM40`: `createOrder` and `modifyOrder` accept only ETH or the order's base asset as the liquidation reward.
 The reward is paid out when a position closes, so another token could keep it from closing.
 

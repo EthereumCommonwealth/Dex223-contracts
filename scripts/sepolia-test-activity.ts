@@ -71,6 +71,8 @@ async function main() {
   }
 
   const mm = await ethers.getContractAt('contracts/dex-core/Dex223MarginModule.sol:MarginModule', st.marginModule, s)
+  // A module from before the terms check has no orderTerms: stop before anything is sent.
+  if (!(await mm.orderTerms(0).then(() => true, () => false))) fail(`module ${mm.target} has no orderTerms: it is older than this script`)
   const order = await mm.orders(orderId)
   if (!eq(order.owner, DEPLOYER) || !eq(order.baseAsset, RED)) fail(`order #${orderId} is not the deployer's RED order`)
 

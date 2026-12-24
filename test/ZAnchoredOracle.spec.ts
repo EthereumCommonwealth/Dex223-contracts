@@ -858,7 +858,7 @@ describe('AnchoredOracle', () => {
         await expect(c.mm.multicall([call('unfreeze', [0]), ...buyAndClose])).to.emit(c.mm, 'PositionClosed')
       })
 
-      it('a holding taken off the token list can no longer be bought, but can still be sold to close', async () => {
+      it('a holding taken off the token list can no longer be bought, but can still be sold, by the owner and to close', async () => {
         const c = await loadFixture(withOrder)
         const listing: any = await deploy('TestTokenList')
         await listing.set(c.collat.target, true)
@@ -877,6 +877,7 @@ describe('AnchoredOracle', () => {
         await swap(DEBT)
         await listing.set(c.collat.target, false)
         await expect(swap(ONE)).to.be.reverted
+        await c.mm.marginSwap(0, 1, 0, 0, ONE, c.base.target, FeeAmount.MEDIUM, 0, 0)
         await expect(c.mm.positionClose(0, false)).to.emit(c.mm, 'PositionClosed')
       })
 

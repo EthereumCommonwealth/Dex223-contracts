@@ -862,9 +862,8 @@ contract MarginModule is IOrderParams
     function marginSwap(
         uint256 _positionId,
         uint256 _assetId1,
-        uint256 _whitelistId1, // Internal ID in the whitelisted array. If set to 0
-                               // then the asset must be found in an auto-listing contract.
-        uint256 _whitelistId2,
+        uint256 _whitelistId1, // Not used: the asset sold is not checked against the list. Kept for callers.
+        uint256 _whitelistId2, // Index of _asset2 in the token list; ignored for an auto-listing contract.
         uint256 _amount,
         address _asset2,
         uint24 _feeTier,
@@ -877,7 +876,8 @@ contract MarginModule is IOrderParams
         // keep the difference. Liquidation now always sells through _swapToBaseAsset and its floor.
         _requirePositionOwner(_positionId);
         address _asset1 = positions[_positionId].assets[_assetId1];
-        _validateAsset(_positionId, _asset1, _whitelistId1);
+        // Only what is bought has to be on the list. The position's own holding was checked when it came in, and
+        // must stay sellable if the list drops it since: with a listing contract, the lender may control that.
         _validateAsset(_positionId, _asset2, _whitelistId2);
         (uint256 amountIn, uint256 amountOut) = _swap(_positionId, _asset1, _amount, _asset2, _feeTier, _minAmountOut, _priceLimitX96);
         _requireSolventAfterSwap(_positionId, !_isFairSale(_positionId, _asset1, _asset2, amountIn, amountOut));
@@ -1479,7 +1479,8 @@ contract MarginModule is IOrderParams
     /// position and updated the order counters: the payout hands control to `receiver`.
     function _payReward(uint256 orderId, address receiver) internal {
         (uint256 rewardAmount, address rewardAsset, ) = getOrderExpirationData(orderId);
-        _transferOut(rewardAsset, rewardAmount, receiver);
+        // A zero payout would still call the receiver, and a contract that refuses it could never close.
+        if (rewardAmount > 0) _transferOut(rewardAsset, rewardAmount, receiver);
     }
 
     function _receiveAsset(address asset, uint256 amount) internal {

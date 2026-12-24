@@ -47,6 +47,9 @@ async function main() {
     s = new ethers.Wallet(process.env.SEPOLIA_DEPLOYER_KEY || fail('set SEPOLIA_DEPLOYER_KEY'), rpc)
   }
   if (!eq(s.address, DEPLOYER)) fail(`key is for ${s.address}`)
+  const mm = await ethers.getContractAt('contracts/dex-core/Dex223MarginModule.sol:MarginModule', st.marginModule, s)
+  // A module from before the terms check has no orderTerms: stop before anything is sent.
+  if (!(await mm.orderTerms(0).then(() => true, () => false))) fail(`module ${mm.target} has no orderTerms: it is older than this script`)
   // Deadlines from chain time, not the local clock: equal on a live network, and right on a fork whose clock was advanced.
   const now = (await rpc.getBlock('latest'))!.timestamp
   const rawEstimate = rpc.estimateGas.bind(rpc)
@@ -81,7 +84,6 @@ async function main() {
   console.log(`        received ${ethers.formatEther((await tot1.balanceOf(DEPLOYER)) - before)} TOT1`)
 
   // 2-3. Lending order
-  const mm = await ethers.getContractAt('contracts/dex-core/Dex223MarginModule.sol:MarginModule', st.marginModule, s)
   const list = [RED, TOT1]
   await send('addTokenlist [RED, TOT1]', mm.addTokenlist(list, false, await fees()))
   const whitelistId = await predictTokenListsID(list, false)

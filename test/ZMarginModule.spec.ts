@@ -1166,6 +1166,19 @@ describe('MarginModule', () => {
       }
     })
 
+    it('a contract that cannot receive ETH can close when the ETH reward is zero', async () => {
+      const c = await fundedOrder({ liquidationRewardAsset: ethers.ZeroAddress, liquidationRewardAmount: 0n })
+      const borrower: any = await (await ethers.getContractFactory('TestContractBorrower')).deploy()
+      const one = expandTo18Decimals(1)
+      await c.collat.transfer(borrower.target, one)
+      await c.base.transfer(borrower.target, one)
+      const exec = (to: any, fn: string, a: any[]) => borrower.exec(to.target, to.interface.encodeFunctionData(fn, a))
+      for (const t of [c.base, c.collat]) await exec(t, 'approve', [c.mm.target, ethers.MaxUint256])
+      await exec(c.mm, 'takeLoan', [0, one, 0, one, await c.mm.orderTerms(0)])
+      await exec(c.mm, 'positionDeposit', [0, c.base.target, 0, one / 2n])
+      await expect(exec(c.mm, 'positionClose', [0, false])).to.emit(c.mm, 'PositionClosed')
+    })
+
     it('a loan is refused when any term changed after the borrower read them', async () => {
       const c = await fundedOrder()
       const loan = (terms: string) => c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), terms)
