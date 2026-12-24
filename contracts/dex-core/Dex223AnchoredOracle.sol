@@ -74,7 +74,7 @@ contract AnchoredOracle {
     /// @notice An incident counts as continuous only while pokes are at most this far apart, so a record
     ///         left over from an old one cannot skip the grace period of a new one.
     uint256 public constant INCIDENT_GAP = 15 minutes;
-    /// @notice Wait before a change to a token that has been configured before. Positions already rely on it.
+    /// @notice Wait before a change that open positions rely on. See setToken and setMaxPoolDeviation.
     uint256 public constant CHANGE_DELAY = 2 days;
     /// @notice A change not carried out this long after its delay has to be queued again.
     uint256 public constant CHANGE_WINDOW = 7 days;
@@ -140,7 +140,10 @@ contract AnchoredOracle {
         pendingOwner = address(0);
     }
 
+    /// @notice Immediate until finishSetup, then queued and delayed like a token change.
     function setMaxPoolDeviation(uint16 bps) external onlyOwner {
+        require(bps > 0 && bps <= MAX_DEVIATION_BPS, "AO: bad deviation");
+        if (setupFinished && !_changeReady(address(0), keccak256(abi.encode("maxPoolDeviation", bps)))) return;
         _setMaxPoolDeviation(bps);
     }
 
@@ -148,6 +151,8 @@ contract AnchoredOracle {
     /// @dev Immediate for a new token until finishSetup. After that, and for any token configured before, the
     ///      first call only queues the change and the same call after CHANGE_DELAY carries it out, so nobody
     ///      can reprice open positions, or add a worthless token that a live order accepts, at once.
+    ///      One exception: a token that nothing can price (see _stuck) gets its new sources at once. The owner
+    ///      is trusted with that price, because the alternative is positions nobody can close for two days.
     ///      Check the feed's aggregator before adding it: one that stops at a minimum or maximum answer keeps
     ///      reporting that limit as a fresh price.
     ///      Refused unless the sources answer and agree at that moment.
@@ -171,14 +176,16 @@ contract AnchoredOracle {
             require(secondMaxAge == 0 && maxDeviationBps == 0, "AO: no second source");
         }
         _checkDecimals(token, tokenDecimals);
-        // The other version of a configured token is not a new token: its own entry would be read first.
-        address erc20 = _erc20VersionOf(token);
-        require(erc20 == address(0) || !known[erc20], "AO: use the ERC-20 address");
-        // A feed that has been down for the grace period is replaced at once, or positions stay stuck.
-        bool delayed = (setupFinished || known[token]) && !_graceOver(token);
-        if (delayed && !_changeReady(token, keccak256(abi.encode(
+        _checkVersion(token);
+        bytes32 id = keccak256(abi.encode(
             "set", token, tokenDecimals, feed, feedMaxAge, second, secondMaxAge, maxDeviationBps
-        )))) return;
+        ));
+        if ((setupFinished || known[token]) && !_stuck(token, tokenDecimals)) {
+            if (!_changeReady(token, id)) return;
+        } else {
+            // Applied without the wait: an entry queued earlier must not approve the same change again later.
+            delete queuedAt[id];
+        }
         _store(token, tokenDecimals, feed, feedMaxAge, second, secondMaxAge, maxDeviationBps);
     }
 
@@ -212,7 +219,9 @@ contract AnchoredOracle {
         emit TokenRemoved(token);
     }
 
-    /// @notice From now on new tokens wait CHANGE_DELAY as well. Call it before the first order. One way.
+    /// @notice From now on new tokens and setMaxPoolDeviation wait CHANGE_DELAY as well. One way. A deployment is
+    ///         not complete without it: call it once the tokens are set, before the margin module uses this
+    ///         oracle, and check that setupFinished() is true.
     function finishSetup() external onlyOwner {
         setupFinished = true;
         emit SetupFinished();
@@ -337,6 +346,22 @@ contract AnchoredOracle {
         require(block.timestamp >= queued + CHANGE_DELAY, "AO: change waiting");
         delete queuedAt[id];
         return true;
+    }
+
+    /// @dev The other version of a configured token is not a new token: its own entry would be read first. A token
+    ///      that already has its own entry (set before its wrapper was) can still be changed.
+    function _checkVersion(address token) internal view {
+        if (tokens[token].feed != address(0)) return;
+        address erc20 = _erc20VersionOf(token);
+        require(erc20 == address(0) || !known[erc20], "AO: use the ERC-20 address");
+    }
+
+    /// @dev True when nothing can value the positions in `token`: its feed has been down for the grace period,
+    ///      is down now, and no second source answers. Never for a change of decimals, which no outage explains.
+    function _stuck(address token, uint8 tokenDecimals) internal view returns (bool) {
+        TokenConfig memory c = tokens[token];
+        if (c.feed == address(0) || c.tokenDecimals != tokenDecimals || !_graceOver(token)) return false;
+        return _feedPrice(c) == 0 && (c.second == address(0) || _secondPrice(c) == 0);
     }
 
     /// @dev A token that reports its decimals must report these. Liquidation values have no other check on them.
