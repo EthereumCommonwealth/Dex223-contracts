@@ -97,8 +97,8 @@ contract AnchoredOracle {
     /// @notice The last limit set during setup or after the wait. Going back up to it needs no new wait, until a
     ///         lower limit has stood for CHANGE_DELAY and takes its place.
     uint16 public approvedPoolDeviationBps;
-    /// @notice When maxPoolDeviationBps was last set.
-    uint64 public poolDeviationSetAt;
+    /// @notice Since when maxPoolDeviationBps has been below the approved limit. Zero: it is not.
+    uint64 public poolDeviationLoweredAt;
 
     mapping(address => TokenConfig) public tokens;
     mapping(address => Incident) public incidents;
@@ -162,13 +162,19 @@ contract AnchoredOracle {
     ///         back up to the last approved limit, so a mistake or a short tightening can be undone.
     function setMaxPoolDeviation(uint16 bps) external onlyOwner {
         require(bps > 0 && bps <= MAX_DEVIATION_BPS, "AO: bad deviation");
-        if (block.timestamp >= poolDeviationSetAt + CHANGE_DELAY) approvedPoolDeviationBps = maxPoolDeviationBps;
+        if (poolDeviationLoweredAt != 0 && block.timestamp >= poolDeviationLoweredAt + CHANGE_DELAY) {
+            approvedPoolDeviationBps = maxPoolDeviationBps;
+            poolDeviationLoweredAt = 0;
+        }
         if (!setupFinished) {
             approvedPoolDeviationBps = bps;
         } else if (bps > approvedPoolDeviationBps) {
             if (!_changeReady(address(0), keccak256(abi.encode("maxPoolDeviation", bps)))) return;
             approvedPoolDeviationBps = bps;
         }
+        // Further changes below the approved limit do not restart the clock, or they could keep it alive forever.
+        if (bps >= approvedPoolDeviationBps) poolDeviationLoweredAt = 0;
+        else if (poolDeviationLoweredAt == 0) poolDeviationLoweredAt = uint64(block.timestamp);
         changeCount[address(0)]++;
         _setMaxPoolDeviation(bps);
     }
@@ -491,7 +497,6 @@ contract AnchoredOracle {
     function _setMaxPoolDeviation(uint16 bps) internal {
         require(bps > 0 && bps <= MAX_DEVIATION_BPS, "AO: bad deviation");
         maxPoolDeviationBps = bps;
-        poolDeviationSetAt = uint64(block.timestamp);
         emit MaxPoolDeviationSet(bps);
     }
 

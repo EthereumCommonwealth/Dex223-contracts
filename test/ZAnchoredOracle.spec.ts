@@ -367,8 +367,11 @@ describe('AnchoredOracle', () => {
     it('after setup, a lower pool limit replaces the approved one once it has stood for two days', async () => {
       const { oracle } = await loadFixture(fx)
       await oracle.finishSetup()
+      await oracle.setMaxPoolDeviation(200)
+      await time.increase(86_400)
+      // Setting another low limit does not restart the clock.
       await oracle.setMaxPoolDeviation(300)
-      await time.increase(2 * 86_400 + 1)
+      await time.increase(86_400)
       await expect(oracle.setMaxPoolDeviation(500)).to.emit(oracle, 'ChangeQueued')
       expect(await oracle.maxPoolDeviationBps()).to.eq(300n)
       await time.increase(2 * 86_400)
