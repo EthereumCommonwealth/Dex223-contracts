@@ -364,6 +364,18 @@ describe('AnchoredOracle', () => {
       expect(await oracle.getLiquidationAmountOut(usdc, weth, E18)).to.eq(1500n * 10n ** 6n)
     })
 
+    it('after setup, a lower pool limit replaces the approved one once it has stood for two days', async () => {
+      const { oracle } = await loadFixture(fx)
+      await oracle.finishSetup()
+      await oracle.setMaxPoolDeviation(300)
+      await time.increase(2 * 86_400 + 1)
+      await expect(oracle.setMaxPoolDeviation(500)).to.emit(oracle, 'ChangeQueued')
+      expect(await oracle.maxPoolDeviationBps()).to.eq(300n)
+      await time.increase(2 * 86_400)
+      await expect(oracle.setMaxPoolDeviation(500)).to.emit(oracle, 'MaxPoolDeviationSet').withArgs(500)
+      expect(await oracle.approvedPoolDeviationBps()).to.eq(500n)
+    })
+
     it('refuses a poke without the gas to read the sources', async () => {
       const { oracle, weth, ethFeed } = await loadFixture(fx)
       await ethFeed.setBroken(true)
@@ -681,7 +693,7 @@ describe('UniswapV3TwapSource', () => {
     const other = await deploy('MockDecimalsToken', 18)
     const F = await ethers.getContractFactory('UniswapV3TwapSource')
     await expect(F.deploy(pool.target, weth.target, 599, 1n)).to.be.revertedWith('TS: bad window')
-    await expect(F.deploy(pool.target, weth.target, 86_401, 1n)).to.be.revertedWith('TS: bad window')
+    await expect(F.deploy(pool.target, weth.target, 2 * HOUR + 1, 1n)).to.be.revertedWith('TS: bad window')
     await expect(F.deploy(pool.target, weth.target, WINDOW, 0n)).to.be.revertedWith('TS: no liquidity floor')
     await expect(F.deploy(pool.target, other.target, WINDOW, 1n)).to.be.revertedWith('TS: token not in pool')
     const odd = await deploy('MockDecimalsToken', 25)

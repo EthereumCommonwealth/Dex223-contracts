@@ -78,11 +78,12 @@ contract AnchoredOracle {
     /// @notice Wait before a change that open positions rely on. See setToken and setMaxPoolDeviation.
     uint256 public constant CHANGE_DELAY = 2 days;
     /// @notice How long both sources of a token must have been down before setToken skips the wait. Longer than
-    ///         a TWAP window, so that one push of the second source's pool cannot make it look down for all of it.
+    ///         a TWAP window (UniswapV3TwapSource allows two hours; keep any other source well below six), so that one push of the second source's pool cannot make it look down for all of it.
     uint256 public constant BLIND_DELAY = 6 hours;
     /// @dev Gas for reading one source. A call that cannot give this much is refused, so that nobody can make a
-    ///      working source look down by running it out of gas.
-    uint256 private constant SOURCE_GAS = 300000;
+    ///      working source look down by running it out of gas. A TWAP read is under 100,000 on Ethereum; the
+    ///      rest is room for chains where storage reads cost more.
+    uint256 private constant SOURCE_GAS = 1000000;
     /// @notice A change not carried out this long after its delay has to be queued again.
     uint256 public constant CHANGE_WINDOW = 7 days;
 
@@ -93,8 +94,11 @@ contract AnchoredOracle {
 
     /// @notice Largest accepted gap between a pair's outside price and Dex223's own pool TWAP.
     uint16 public maxPoolDeviationBps;
-    /// @notice The last limit set during setup or after the wait. Going back up to it needs no new wait.
+    /// @notice The last limit set during setup or after the wait. Going back up to it needs no new wait, until a
+    ///         lower limit has stood for CHANGE_DELAY and takes its place.
     uint16 public approvedPoolDeviationBps;
+    /// @notice When maxPoolDeviationBps was last set.
+    uint64 public poolDeviationSetAt;
 
     mapping(address => TokenConfig) public tokens;
     mapping(address => Incident) public incidents;
@@ -158,6 +162,7 @@ contract AnchoredOracle {
     ///         back up to the last approved limit, so a mistake or a short tightening can be undone.
     function setMaxPoolDeviation(uint16 bps) external onlyOwner {
         require(bps > 0 && bps <= MAX_DEVIATION_BPS, "AO: bad deviation");
+        if (block.timestamp >= poolDeviationSetAt + CHANGE_DELAY) approvedPoolDeviationBps = maxPoolDeviationBps;
         if (!setupFinished) {
             approvedPoolDeviationBps = bps;
         } else if (bps > approvedPoolDeviationBps) {
@@ -486,6 +491,7 @@ contract AnchoredOracle {
     function _setMaxPoolDeviation(uint16 bps) internal {
         require(bps > 0 && bps <= MAX_DEVIATION_BPS, "AO: bad deviation");
         maxPoolDeviationBps = bps;
+        poolDeviationSetAt = uint64(block.timestamp);
         emit MaxPoolDeviationSet(bps);
     }
 

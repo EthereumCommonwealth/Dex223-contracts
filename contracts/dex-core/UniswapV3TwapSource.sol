@@ -30,7 +30,7 @@ contract UniswapV3TwapSource {
     uint256 private immutable quoteUnit;
 
     constructor(address _pool, address _token, uint32 _window, uint128 _minLiquidity) {
-        require(_window >= 10 minutes && _window <= 1 days, "TS: bad window");
+        require(_window >= 10 minutes && _window <= 2 hours, "TS: bad window");
         require(_minLiquidity > 0, "TS: no liquidity floor");
         address t0 = ITwapPoolTokens(_pool).token0();
         address t1 = ITwapPoolTokens(_pool).token1();
