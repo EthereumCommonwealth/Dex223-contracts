@@ -105,7 +105,7 @@ async function main() {
   for (const p of plan) {
     const id = await mm.positionIndex()
     await send(`takeLoan #${id}: ${ethers.formatEther(p.loan)} RED on ${ethers.formatEther(p.collateral)} TOT1 (${p.note})`,
-      mm.takeLoan(orderId, p.loan, 0, p.collateral, await fees()))
+      mm.takeLoan(orderId, p.loan, 0, p.collateral, await mm.orderTerms(orderId), await fees()))
     if (p.swap > 0n) {
       // asset 0 is RED (the loan), the order's whitelist is [RED, TOT1]: RED is whitelist index 0, TOT1 index 1.
       await send(`  marginSwap ${ethers.formatEther(p.swap)} RED -> TOT1 in #${id}`,

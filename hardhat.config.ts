@@ -264,11 +264,11 @@ const config: HardhatUserConfig = {
         settings: { optimizer: { enabled: true, runs: 1 }, debug: { revertStrings: "strip" } }
       },
       // MarginModule reverts with short codes (MMnn, table in docs/margin-revert-codes.md) to stay
-      // under the limit with lender protection added (about 24,530 bytes at runs: 1). It used
+      // under the limit with lender protection added (about 23,090 bytes at runs: 1). It used
       // to be compiled with revertStrings: "strip" only because the test scaffolding
       // (UtilityModuleCfg and friends) shared its file and was 383 bytes over even at runs: 1. That
       // scaffolding now lives in contracts/test/MarginModuleTestHelpers.sol with the squeezed
-      // settings; the deployable module gets its reasons back. Headroom is thin: re-run
+      // settings; the deployable module gets its reasons back. Re-run
       // scripts/check-contract-sizes.ts after any change here.
       "contracts/dex-core/Dex223MarginModule.sol": {
         version: "0.7.6",

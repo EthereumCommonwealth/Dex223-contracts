@@ -200,7 +200,7 @@ async function main() {
   // 6. Borrow 1 base against 1 collateral. Debt doubles every minute.
   await step('takeLoan', async () => {
     const idx = await mm.positionIndex()
-    const note = await send('opened', mm.takeLoan(orderId, LOAN, 0, COLLATERAL))
+    const note = await send('opened', mm.takeLoan(orderId, LOAN, 0, COLLATERAL, await mm.orderTerms(orderId)))
     state.positionId = idx.toString(); return `${note} positionId ${idx}`
   })
   const positionId = BigInt(state.positionId)

@@ -256,7 +256,7 @@ describe('MarginModule', () => {
     it('opens a position and records it', async () => {
       const { mm, wallet } = await ready()
       expect(await mm.positionIndex()).to.eq(0n)
-      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await mm.orderTerms(0))
       expect(await mm.positionIndex()).to.eq(1n)
       const pos = await mm.positions(0)
       expect(pos.owner).to.eq(wallet.address)
@@ -267,7 +267,7 @@ describe('MarginModule', () => {
     it('debits the order balance by the loan amount', async () => {
       const { mm } = await ready()
       const before = (await mm.orders(0)).balance
-      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await mm.orderTerms(0))
       expect((await mm.orders(0)).balance).to.eq(before - expandTo18Decimals(1))
     })
 
@@ -279,40 +279,40 @@ describe('MarginModule', () => {
       await c.base.approve(c.mm.target, ethers.MaxUint256)
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
-      await expect(c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))).to.be.reverted
+      await expect(c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))).to.be.reverted
     })
 
     it('rejects a loan exceeding the order balance', async () => {
       const { mm } = await ready()
-      await expect(mm.takeLoan(0, expandTo18Decimals(1000), 0, expandTo18Decimals(1))).to.be.reverted
+      await expect(mm.takeLoan(0, expandTo18Decimals(1000), 0, expandTo18Decimals(1), await mm.orderTerms(0))).to.be.reverted
     })
 
     it('rejects a loan that breaches the leverage limit', async () => {
       const { mm } = await ready()
       // leverage 5: a 50e18 loan against 1e18 collateral is 51x
-      await expect(mm.takeLoan(0, expandTo18Decimals(50), 0, expandTo18Decimals(1))).to.be.reverted
+      await expect(mm.takeLoan(0, expandTo18Decimals(50), 0, expandTo18Decimals(1), await mm.orderTerms(0))).to.be.reverted
     })
 
     it('does not round the leverage ratio down (5x order, 1 collateral: 4.5 loan is 5.5x)', async () => {
       const { mm } = await ready()
       // The old check computed uint8((1 + 4.5) / 1) = 5 and let this through.
-      await expect(mm.takeLoan(0, expandTo18Decimals(45) / 10n, 0, expandTo18Decimals(1)))
+      await expect(mm.takeLoan(0, expandTo18Decimals(45) / 10n, 0, expandTo18Decimals(1), await mm.orderTerms(0)))
         .to.be.revertedWith('MM15')
       // Comfortably within 5x: (1 + 3.9) / 1 = 4.9x.
-      await mm.takeLoan(0, expandTo18Decimals(39) / 10n, 0, expandTo18Decimals(1))
+      await mm.takeLoan(0, expandTo18Decimals(39) / 10n, 0, expandTo18Decimals(1), await mm.orderTerms(0))
       expect((await mm.positions(0)).open).to.eq(true)
     })
 
     it('rejects a loan with zero collateral instead of dividing by zero', async () => {
       const { mm } = await ready()
       // The oracle refuses the quote first; the module keeps its own guard in case that changes.
-      await expect(mm.takeLoan(0, expandTo18Decimals(1), 0, 0n)).to.be.revertedWith('Oracle: zero amount')
+      await expect(mm.takeLoan(0, expandTo18Decimals(1), 0, 0n, await mm.orderTerms(0))).to.be.revertedWith('Oracle: zero amount')
     })
 
     it('two sequential loans get distinct position ids', async () => {
       const { mm } = await ready()
-      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
-      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await mm.orderTerms(0))
+      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await mm.orderTerms(0))
       expect(await mm.positionIndex()).to.eq(2n)
       expect((await mm.positions(0)).owner).to.not.eq(ethers.ZeroAddress)
       expect((await mm.positions(1)).owner).to.not.eq(ethers.ZeroAddress)
@@ -381,7 +381,7 @@ describe('MarginModule', () => {
         it('lends up to the order leverage against it and keeps the position solvent', async () => {
           const { mm } = await ready()
           // (2,600 + 10,000) / 2,600 < 5x
-          await mm.takeLoan(0, USDC(10000n), 0, ONE)
+          await mm.takeLoan(0, USDC(10000n), 0, ONE, await mm.orderTerms(0))
           const [debt, value] = await mm.getPositionStatus(0)
           expect(debt).to.eq(USDC(10000n))
           expect(value).to.be.closeTo(USDC(12600n), USDC(2600n) / 5000n)
@@ -391,7 +391,7 @@ describe('MarginModule', () => {
         it('refuses a loan past the order leverage', async () => {
           const { mm } = await ready()
           // (2,600 + 10,500) / 2,600 > 5x
-          await expect(mm.takeLoan(0, USDC(10500n), 0, ONE)).to.be.revertedWith('MM15')
+          await expect(mm.takeLoan(0, USDC(10500n), 0, ONE, await mm.orderTerms(0))).to.be.revertedWith('MM15')
         })
       })
     }
@@ -432,7 +432,7 @@ describe('MarginModule', () => {
       await c.base.approve(c.mm.target, ethers.MaxUint256)
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
-      await c.mm.takeLoan(0, ONE, 0, ONE)
+      await c.mm.takeLoan(0, ONE, 0, ONE, await c.mm.orderTerms(0))
       // The borrower trades half the loan into USDT.
       await c.mm.marginSwap(0, 0, 0, 2, ONE / 2n, u, FeeAmount.MEDIUM, 0, 0)
       const assets = await c.mm.getPositionAssets(0)
@@ -475,7 +475,7 @@ describe('MarginModule', () => {
       await c.mm.setOrderStatus(1, true)
       await c.mm.orderDepositToken(1, expandTo18Decimals(10))
       await c.mm.orderWithdraw(1, expandTo18Decimals(1))
-      await c.mm.takeLoan(1, ONE, 0, ONE)
+      await c.mm.takeLoan(1, ONE, 0, ONE, await c.mm.orderTerms(1))
       expect((await c.mm.getPositionAssets(1))[0]).to.eq(c.usdt.target)
     })
 
@@ -533,7 +533,7 @@ describe('MarginModule', () => {
       const balBefore = (await mm.orders(0)).balance
       await evil.arm(mm.target, 0, expandTo18Decimals(1), expandTo18Decimals(1))
 
-      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await mm.orderTerms(0))
 
       expect(await evil.reentered(), 'the token did not re-enter - test proves nothing').to.eq(true)
 
@@ -581,7 +581,7 @@ describe('MarginModule', () => {
 
       const balBefore = (await mm.orders(0)).balance
       await evil.arm(mm.target, 0, expandTo18Decimals(1), expandTo18Decimals(1))
-      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await mm.orderTerms(0))
 
       expect(await evil.reentered(), 'the token never re-entered').to.eq(true)
       expect(await evil.innerSucceeded(), 'nested takeLoan executed despite the guard').to.eq(false)
@@ -603,8 +603,8 @@ describe('MarginModule', () => {
       await base.approve(mm.target, ethers.MaxUint256)
       await collat.approve(mm.target, ethers.MaxUint256)
       await mm.orderDepositToken(0, expandTo18Decimals(100))
-      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
-      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await mm.orderTerms(0))
+      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await mm.orderTerms(0))
       expect(await mm.positionIndex()).to.eq(2n)
       await expect(mm.orderWithdraw(0, expandTo18Decimals(1))).to.not.be.reverted
     })
@@ -639,7 +639,7 @@ describe('MarginModule', () => {
       await evil.approve(mm.target, ethers.MaxUint256)
       await mm.orderDepositToken(0, expandTo18Decimals(500))
 
-      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await mm.orderTerms(0))
       expect(await mm.subjectToLiquidation(0)).to.eq(false)
 
       // let interest accrue past the collateral
@@ -702,7 +702,7 @@ describe('MarginModule', () => {
       await c.base.approve(c.mm.target, ethers.MaxUint256)
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
 
       // Used to revert: (value - debt) * ... / (interest * initialBalance) with interest == 0.
       const [liquidatable, , , liquidated, insolvencyAt] = await c.mm.subjectToLiquidationExtended(0)
@@ -719,7 +719,7 @@ describe('MarginModule', () => {
       await c.base.approve(c.mm.target, ethers.MaxUint256)
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
 
       // Holds ~2 of value against a debt of 1 growing 0.5 per 30 days. The liquidation threshold is
       // the debt plus the 10% maintenance margin, so it starts at 1.1 and grows 0.55 per 30 days:
@@ -756,7 +756,7 @@ describe('MarginModule', () => {
       await tok.mint(wallet.address, expandTo18Decimals(1000))
       await tok.approve(mm.target, ethers.MaxUint256)
       await mm.orderDepositToken(0, expandTo18Decimals(500))
-      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await mm.orderTerms(0))
       return { mm, tok, tokAddr, wallet, other }
     }
 
@@ -834,7 +834,7 @@ describe('MarginModule', () => {
       await c.base.approve(c.mm.target, ethers.MaxUint256)
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
       // assets[0] = base (loan), assets[1] = collateral
       const assets = await c.mm.getPositionAssets(0)
       expect(assets.length).to.eq(2)
@@ -916,7 +916,7 @@ describe('MarginModule', () => {
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.third.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
       await c.mm.positionDeposit(0, c.third.target, 2, expandTo18Decimals(1))
       expect((await c.mm.getPositionAssets(0)).length).to.eq(3)
       return c
@@ -931,7 +931,7 @@ describe('MarginModule', () => {
       await c.base.approve(c.mm.target, ethers.MaxUint256)
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
       await time.increase(30 * DAY)
 
       const baseBefore = await c.base.balanceOf(c.wallet.address)
@@ -981,7 +981,7 @@ describe('MarginModule', () => {
       await c.base.approve(c.mm.target, ethers.MaxUint256)
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
       await time.increase(90 * DAY)
       expect(await c.mm.subjectToLiquidation(0)).to.eq(true)
       return c
@@ -1041,7 +1041,7 @@ describe('MarginModule', () => {
       await c.base.approve(c.mm.target, ethers.MaxUint256)
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
       await time.increase(30 * DAY)
       expect(await c.mm.subjectToLiquidation(0)).to.eq(false)
 
@@ -1075,7 +1075,7 @@ describe('MarginModule', () => {
   describe('interest accrual', () => {
     it('debt grows linearly with time at interestRate per 30 days', async () => {
       const c = await fundedOrder({ interestRate: 10000n, duration: BigInt(365 * DAY) }) // 100% per 30 days
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
       const [debt0] = await c.mm.getPositionStatus(0)
       expect(debt0).to.eq(expandTo18Decimals(1))
 
@@ -1090,7 +1090,7 @@ describe('MarginModule', () => {
 
     it('positionClose pays principal plus accrued interest back into the order', async () => {
       const c = await fundedOrder({ interestRate: 10000n, duration: BigInt(365 * DAY) })
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
       // Top the position up so it can repay without selling collateral.
       await c.mm.positionDeposit(0, c.base.target, 0, expandTo18Decimals(1))
       await time.increase(15 * DAY)
@@ -1101,7 +1101,7 @@ describe('MarginModule', () => {
 
     it('a zero-interest loan repays exactly the principal', async () => {
       const c = await fundedOrder({ interestRate: 0n, duration: BigInt(365 * DAY) })
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
       await time.increase(200 * DAY)
       const [debt] = await c.mm.getPositionStatus(0)
       expect(debt).to.eq(expandTo18Decimals(1))
@@ -1140,7 +1140,7 @@ describe('MarginModule', () => {
 
     it('is blocked while the order has an open position', async () => {
       const c = await fundedOrder()
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
       await expect(c.mm.modifyOrder(...args(c, c.whitelistId))).to.be.revertedWith('MM04')
       await c.mm.positionDeposit(0, c.base.target, 0, expandTo18Decimals(1))
       await c.mm.positionClose(0, true)
@@ -1148,10 +1148,60 @@ describe('MarginModule', () => {
       expect((await c.mm.orders(0)).interestRate).to.eq(777n)
     })
 
+    it('takes the reward only in ETH or the base asset, on creating and on changing an order', async () => {
+      const c = await fundedOrder()
+      const change = (reward: any) => {
+        const a: any[] = [...args(c, c.whitelistId)]
+        a[9] = reward
+        return c.mm.modifyOrder(...a)
+      }
+      for (const bad of [c.collat.target, c.other.address]) {
+        await expect(c.mm.createOrder({ ...c.orderParams, liquidationRewardAsset: bad })).to.be.revertedWith('MM40')
+        await expect(change(bad)).to.be.revertedWith('MM40')
+      }
+      for (const good of [c.base.target, ethers.ZeroAddress]) {
+        await c.mm.createOrder({ ...c.orderParams, liquidationRewardAsset: good })
+        await change(good)
+        expect((await c.mm.orders(0)).expirationData.liquidationRewardAsset).to.eq(good)
+      }
+    })
+
+    it('a loan is refused when any term changed after the borrower read them', async () => {
+      const c = await fundedOrder()
+      const loan = (terms: string) => c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), terms)
+      let seen = await c.mm.orderTerms(0)
+      expect(seen).to.not.eq(ethers.ZeroHash)
+      const changes = [
+        () => c.mm.modifyOrder(...args(c, c.whitelistId)),
+        () => c.mm.orderSetCollaterals(0, [c.collat.target, c.base.target]),
+        () => c.mm.orderSetLenderProtection(0, 2000, ethers.ZeroAddress),
+        () => c.mm.multicall([c.mm.interface.encodeFunctionData('orderSetCollaterals', [0, [c.collat.target]])]),
+      ]
+      for (const change of changes) {
+        await change()
+        await expect(loan(seen)).to.be.revertedWith('MM39')
+        const now = await c.mm.orderTerms(0)
+        expect(now).to.not.eq(seen)
+        seen = now
+      }
+      await expect(loan(ethers.ZeroHash)).to.be.revertedWith('MM39')
+      // Changing terms and back is still a change: the fingerprint is never reused.
+      await changes[1]()
+      await changes[3]()
+      await expect(loan(seen)).to.be.revertedWith('MM39')
+      // What does not touch the terms leaves the fingerprint alone.
+      const last = await c.mm.orderTerms(0)
+      await c.mm.orderSetLenderProtection(0, 2000, c.other.address)
+      await c.mm.setOrderStatus(0, false)
+      await c.mm.setOrderStatus(0, true)
+      expect(await c.mm.orderTerms(0)).to.eq(last)
+      await expect(loan(last)).to.emit(c.mm, 'PositionOpened')
+    })
+
     it('orderSetCollaterals is likewise blocked with open positions and rejects an empty list', async () => {
       const c = await fundedOrder()
       await expect(c.mm.orderSetCollaterals(0, [])).to.be.revertedWith('MM05')
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
       await expect(c.mm.orderSetCollaterals(0, [c.third.target])).to.be.revertedWith('MM04')
     })
   })
@@ -1170,7 +1220,7 @@ describe('MarginModule', () => {
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.third.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
 
       await expect(c.mm.positionDeposit(0, c.third.target, 2, expandTo18Decimals(1))).to.be.reverted
       // Adding to an asset the position already holds does not count against the limit.
@@ -1180,7 +1230,7 @@ describe('MarginModule', () => {
 
     it('positionDeposit rejects assets outside the whitelist', async () => {
       const c = await fundedOrder()
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
       await c.third.approve(c.mm.target, ethers.MaxUint256)
       await expect(c.mm.positionDeposit(0, c.third.target, 0, expandTo18Decimals(1))).to.be.reverted
       await expect(c.mm.positionDeposit(0, c.third.target, 1, expandTo18Decimals(1))).to.be.reverted
@@ -1197,7 +1247,7 @@ describe('MarginModule', () => {
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.third.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
 
       // An unpriceable holding would leave the position impossible to value, close or liquidate.
       await expect(c.mm.positionDeposit(0, c.third.target, 2, expandTo18Decimals(1))).to.be.revertedWith('Oracle: no pool found')
@@ -1225,7 +1275,7 @@ describe('MarginModule', () => {
       await c.base.approve(c.mm.target, ethers.MaxUint256)
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
 
       const amount = expandTo18Decimals(1)
       await c.collat223['transfer(address,uint256)'](c.mm.target, amount)   // credits erc223deposit[wallet][collat223]
@@ -1320,9 +1370,9 @@ describe('MarginModule', () => {
       const c = await ethOrder()
       const collateral = expandTo18Decimals(1)
       const reward = expandTo18Decimals(1) / 100n
-      await expect(c.mm.takeLoan(0, expandTo18Decimals(1), 0, collateral, { value: collateral }))
+      await expect(c.mm.takeLoan(0, expandTo18Decimals(1), 0, collateral, await c.mm.orderTerms(0), { value: collateral }))
         .to.be.revertedWith('MM17')
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, collateral, { value: collateral + reward })
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, collateral, await c.mm.orderTerms(0), { value: collateral + reward })
       // Ether is both base and collateral, so the position holds a single 2 ETH balance.
       expect((await c.mm.getPositionAssets(0)).length).to.eq(1)
       expect((await c.mm.getPositionBalances(0))[0]).to.eq(expandTo18Decimals(2))
@@ -1342,11 +1392,11 @@ describe('MarginModule', () => {
       const c = await ethOrder()
       const collateral = expandTo18Decimals(1)
       const reward = expandTo18Decimals(1) / 100n
-      await expect(c.mm.takeLoan(0, expandTo18Decimals(1), 0, collateral, { value: collateral + reward + 1n }))
+      await expect(c.mm.takeLoan(0, expandTo18Decimals(1), 0, collateral, await c.mm.orderTerms(0), { value: collateral + reward + 1n }))
         .to.be.revertedWith('MM18')
       // A token order takes no Ether at all.
       const t = await fundedOrder()
-      await expect(t.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), { value: 1n }))
+      await expect(t.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await t.mm.orderTerms(0), { value: 1n }))
         .to.be.revertedWith('MM18')
     })
   })
@@ -1375,7 +1425,7 @@ describe('MarginModule', () => {
   describe('positionWithdraw', () => {
     it('is refused while the position is open and works after a close without autoWithdraw', async () => {
       const c = await fundedOrder({ interestRate: 0n })
-      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+      await c.mm.takeLoan(0, expandTo18Decimals(1), 0, expandTo18Decimals(1), await c.mm.orderTerms(0))
       await expect(c.mm.positionWithdraw(0, c.collat.target)).to.be.revertedWith('MM32')
       await c.mm.positionClose(0, false)
       const before = await c.collat.balanceOf(c.wallet.address)
@@ -1452,14 +1502,14 @@ describe('MarginModule', () => {
 
     it('multicall cannot reuse one Ether payment as collateral for two loans', async () => {
       const c = await twoEthOrders()
-      const call = c.mm.interface.encodeFunctionData('takeLoan', [0, ONE, 0, ONE])
+      const call = c.mm.interface.encodeFunctionData('takeLoan', [0, ONE, 0, ONE, await c.mm.orderTerms(0)])
       await expect(c.mm.multicall([call, call], { value: ONE + ONE / 100n })).to.be.reverted
       expect(await c.mm.positionIndex()).to.eq(0n)
     })
 
     it('the borrower cannot swap the loan into a thin pool and leave the position underwater', async () => {
       const c = await fundedOrder()
-      await c.mm.takeLoan(0, expandTo18Decimals(4), 0, ONE)    // 4 base borrowed on 1 collat, 5x
+      await c.mm.takeLoan(0, expandTo18Decimals(4), 0, ONE, await c.mm.orderTerms(0))    // 4 base borrowed on 1 collat, 5x
       // A pool the borrower controls, where 1 base buys only 0.01 collat.
       await thinPool(c, [100n, 1n])
       // Selling the 4 base there would leave holdings worth ~1 against a debt of 4.
@@ -1479,7 +1529,7 @@ describe('MarginModule', () => {
       await c.base.approve(c.mm.target, ethers.MaxUint256)
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
-      await c.mm.takeLoan(0, ONE, 0, ONE)
+      await c.mm.takeLoan(0, ONE, 0, ONE, await c.mm.orderTerms(0))
       await time.increase(90 * DAY)
       // `other` is a third party: the lender names it keeper so it may complete a loss liquidation.
       await c.mm.orderSetLenderProtection(0, 0, c.other.address)
@@ -1576,7 +1626,7 @@ describe('MarginModule', () => {
       await c.base.approve(c.mm.target, ethers.MaxUint256)
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
-      await c.mm.takeLoan(0, loan, 0, collateral)
+      await c.mm.takeLoan(0, loan, 0, collateral, await c.mm.orderTerms(0))
       return c
     }
 
@@ -1594,7 +1644,7 @@ describe('MarginModule', () => {
       await c.base.approve(c.mm.target, ethers.MaxUint256)
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
-      await c.mm.takeLoan(0, ONE, 0, ONE)
+      await c.mm.takeLoan(0, ONE, 0, ONE, await c.mm.orderTerms(0))
       return c
     }
 
@@ -1648,9 +1698,9 @@ describe('MarginModule', () => {
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
       // 1 base against 0.05 collat passes the 200x cap but is worth ~1.05 against a threshold of 1.1.
-      await expect(c.mm.takeLoan(0, ONE, 0, ONE / 20n)).to.be.revertedWith('MM19')
+      await expect(c.mm.takeLoan(0, ONE, 0, ONE / 20n, await c.mm.orderTerms(0))).to.be.revertedWith('MM19')
       // 0.2 collat: worth ~1.2, outside the buffer.
-      await c.mm.takeLoan(0, ONE, 0, ONE / 5n)
+      await c.mm.takeLoan(0, ONE, 0, ONE / 5n, await c.mm.orderTerms(0))
       expect(await c.mm.subjectToLiquidation(0)).to.eq(false)
     })
 
@@ -1663,7 +1713,7 @@ describe('MarginModule', () => {
       await c.collat.approve(c.mm.target, ethers.MaxUint256)
       await c.mm.orderDepositToken(0, expandTo18Decimals(100))
       // (2 collat ≈ 2 base + 3 base loan) / 2 = 2.5x. The old integer division reported 2.
-      await expect(c.mm.takeLoan(0, ONE * 3n, 0, ONE * 2n))
+      await expect(c.mm.takeLoan(0, ONE * 3n, 0, ONE * 2n, await c.mm.orderTerms(0)))
         .to.emit(c.mm, 'InitialLeverage')
         .withArgs(0, (v: bigint) => v >= 249n && v <= 251n)
     })
@@ -1936,7 +1986,7 @@ describe('MarginModule', () => {
         if (marginBps[i] !== 0n) await mm.orderSetLenderProtection(i, marginBps[i], ethers.ZeroAddress)
         await mm.setOrderStatus(i, true)
         await mm.orderDepositToken(i, expandTo18Decimals(100))
-        await mm.takeLoan(i, expandTo18Decimals(1), 0, expandTo18Decimals(1))
+        await mm.takeLoan(i, expandTo18Decimals(1), 0, expandTo18Decimals(1), await mm.orderTerms(i))
       }
       return { mm, evil, wallet, other, orderParams }
     }

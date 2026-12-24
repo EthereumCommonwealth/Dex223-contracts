@@ -611,10 +611,10 @@ describe('AnchoredOracle', () => {
 
     it('the margin module lends at the anchored value and not against a pumped pool', async () => {
       const { mm, pump } = await loadFixture(withOrder)
-      await mm.takeLoan(0, E18, 0, E18)
+      await mm.takeLoan(0, E18, 0, E18, await mm.orderTerms(0))
       expect(await mm.subjectToLiquidation(0)).to.eq(false)
       await pump(expandTo18Decimals(1000))
-      await expect(mm.takeLoan(0, E18, 0, E18)).to.be.revertedWith('AO: pool price off')
+      await expect(mm.takeLoan(0, E18, 0, E18, await mm.orderTerms(0))).to.be.revertedWith('AO: pool price off')
     })
 
     describe('margin module on the anchored oracle', () => {
@@ -625,7 +625,7 @@ describe('AnchoredOracle', () => {
       async function leveraged() {
         const c = await withOrder()
         const [, other] = await ethers.getSigners()
-        await c.mm.takeLoan(0, DEBT, 0, 4n * ONE)
+        await c.mm.takeLoan(0, DEBT, 0, 4n * ONE, await c.mm.orderTerms(0))
         await c.mm.marginSwap(0, 0, 0, 1, DEBT, c.collat.target, FeeAmount.MEDIUM, 0, 0)
         const [, holding] = await c.mm.getPositionBalances(0)
         await c.base.transfer(other.address, expandTo18Decimals(1000))
@@ -744,11 +744,11 @@ describe('AnchoredOracle', () => {
 
       it('while the pool is off, an owner can swap everything back to the base asset, or part of it at a fair price', async () => {
         const c = await loadFixture(leveraged)
-        await c.mm.takeLoan(0, DEBT, 0, 4n * ONE)
+        await c.mm.takeLoan(0, DEBT, 0, 4n * ONE, await c.mm.orderTerms(0))
         await c.dump(expandTo18Decimals(60))
         const swap = (id: number, from: number, amount: bigint) =>
           c.mm.marginSwap(id, from, from, 1 - from, amount, from ? c.base.target : c.collat.target, FeeAmount.MEDIUM, 0, 0)
-        await expect(c.mm.takeLoan(0, ONE, 0, ONE)).to.be.revertedWith('AO: pool price off')
+        await expect(c.mm.takeLoan(0, ONE, 0, ONE, await c.mm.orderTerms(0))).to.be.revertedWith('AO: pool price off')
         // The loan's money cannot go into a token at a price the strict check refuses.
         await expect(swap(1, 0, ONE)).to.be.revertedWith('AO: pool price off')
         await expect(swap(0, 1, 5n * ONE)).to.be.revertedWith('AO: pool price off')
@@ -794,7 +794,7 @@ describe('AnchoredOracle', () => {
         await c.collat.transfer(third.address, 4n * ONE)
         await c.base.transfer(third.address, ONE)
         for (const t of [c.base, c.collat]) await t.connect(third).approve(c.mm.target, ethers.MaxUint256)
-        await c.mm.connect(third).takeLoan(0, DEBT, 0, 4n * ONE)
+        await c.mm.connect(third).takeLoan(0, DEBT, 0, 4n * ONE, await c.mm.orderTerms(0))
         await c.mm.connect(third).marginSwap(1, 0, 0, 1, DEBT, c.collat.target, FeeAmount.MEDIUM, 0, 0)
         await c.dump(expandTo18Decimals(300))
         const buy = (by: any) => c.mm.connect(by).liquidateBuy(1, c.collat.target, 11n * ONE)
@@ -872,7 +872,7 @@ describe('AnchoredOracle', () => {
         })
         await c.mm.setOrderStatus(1, true)
         await c.mm.orderDepositToken(1, expandTo18Decimals(100))
-        await c.mm.takeLoan(1, DEBT, 0, 4n * ONE)
+        await c.mm.takeLoan(1, DEBT, 0, 4n * ONE, await c.mm.orderTerms(1))
         const swap = (amount: bigint) => c.mm.marginSwap(0, 0, 0, 0, amount, c.collat.target, FeeAmount.MEDIUM, 0, 0)
         await swap(DEBT)
         await listing.set(c.collat.target, false)

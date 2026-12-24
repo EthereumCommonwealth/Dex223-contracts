@@ -105,7 +105,7 @@ async function main() {
 
   // 4. Borrow 10 RED against 5 TOT1 (3x), trade, close
   const positionId = await mm.positionIndex()
-  await send(`takeLoan: position #${positionId}, 10 RED on 5 TOT1`, mm.takeLoan(orderId, 10n * ONE, 0, 5n * ONE, await fees()))
+  await send(`takeLoan: position #${positionId}, 10 RED on 5 TOT1`, mm.takeLoan(orderId, 10n * ONE, 0, 5n * ONE, await mm.orderTerms(orderId), await fees()))
   console.log(`        liquidatable: ${await mm.subjectToLiquidation(positionId)}`)
   await send('marginSwap: 4 RED -> TOT1 inside the position', mm.marginSwap(positionId, 0, 0, 1, 4n * ONE, TOT1, 3000, 1n, 0, await fees()))
   console.log(`        holdings ${(await mm.getPositionBalances(positionId)).map((b: bigint) => ethers.formatEther(b)).join(' / ')}`)

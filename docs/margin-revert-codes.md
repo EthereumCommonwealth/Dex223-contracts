@@ -45,12 +45,23 @@ next number, and a removed one is not reused.
 | MM36 | Order has active positions (maintenance margin) |
 | MM37 | Maintenance margin out of range                 |
 | MM38 | Lender-only window: loss liquidation            |
+| MM39 | Order terms changed since they were read        |
+| MM40 | Reward must be ETH or the base asset            |
 
 `MM36`-`MM38` were added with `orderSetLenderProtection`: a per-order maintenance margin
 (`orderMaintenanceMarginBps`, 0 = the default 10%, else 10-50%, only changeable while the order has no
 open positions) and a keeper (`orderLiquidationKeeper`). Once a position is worth less than its debt
 (`positionUnderwaterSince` is set by `liquidate()`), only the lender or its keeper may complete the
 liquidation for 24 hours; inside the 10% buffer and after the window, anyone may.
+
+`takeLoan(orderId, amount, collateralIdx, collateralAmount, terms)` takes the order's fingerprint,
+`orderTerms(orderId)`, and reverts with `MM39` if it is no longer current. Every change by `modifyOrder`,
+`orderSetCollaterals` or the maintenance margin gives the order a new one. Read the fingerprint in the same
+block as the terms shown to the borrower (one multicall, or the same block number), and never fetch a fresh
+one when the loan is sent: that would accept whatever the terms have become.
+
+`MM40`: `createOrder` and `modifyOrder` accept only ETH or the order's base asset as the liquidation reward.
+The reward is paid out when a position closes, so another token could keep it from closing.
 
 `MM02` is also the constructor's answer to an oracle whose `liquidationGrace` is zero. An oracle without
 that function (`Dex223Oracle` on its own) makes the deployment revert without a code.
