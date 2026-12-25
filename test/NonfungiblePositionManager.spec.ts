@@ -787,6 +787,22 @@ describe('NonfungiblePositionManager', () => {
       await expect(nft.connect(other).collect({ ...params, recipient: other.address })).to.not.be.reverted
     })
 
+    it('refuses the manager itself as recipient in both token forms: the tokens would be stranded (bounty #178)', async () => {
+      const positions = await nft.positions(tokenId)
+      const pool = await factory.getPool(positions.token0, positions.token1, positions.fee)
+      const params = { pool, tokenId, recipient: nft.target.toString(), amount0Max: MaxUint128, amount1Max: MaxUint128, tokensOutCode: 0n }
+      // ERC-20 form: the tokens would stay in the manager with no way out.
+      await expect(nft.connect(other).collect(params)).to.be.revertedWith('Invalid recipient')
+      // ERC-223 form: the tokens would be booked as a deposit of the pool, which nobody can withdraw.
+      await expect(nft.connect(other).collect({ ...params, tokensOutCode: 3n })).to.be.revertedWith('Invalid recipient')
+      // Nothing was settled: the owed amounts are still there.
+      const after = await nft.positions(tokenId)
+      expect(after.tokensOwed0).to.eq(positions.tokensOwed0)
+      expect(after.tokensOwed1).to.eq(positions.tokensOwed1)
+      // The same call with a real recipient goes through.
+      await expect(nft.connect(other).collect({ ...params, recipient: other.address })).to.not.be.reverted
+    })
+
     it('rejects a pool the manager holds positions in that is not this NFT\'s pool', async () => {
       // A second pool for the same pair at a different fee, with a position minted through the manager,
       // so the manager genuinely knows it. Collecting token 1 against it must still be refused.
